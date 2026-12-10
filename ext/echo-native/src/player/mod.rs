@@ -21,7 +21,6 @@ use symphonia::core::units::Time;
 
 use crate::audio::capture::EventEmitter;
 use crate::audio::resampler::TARGET_SAMPLE_RATE;
-use crate::audio::writer::write_flac_i16;
 use crate::types::{NativeEvent, PlaybackProgressEvent};
 
 /// Decoded mono audio clip ready for playback or waveform extraction.
@@ -188,36 +187,13 @@ pub fn compute_waveform(path: &Path, bins: usize) -> Result<Vec<f64>> {
     Ok(bars)
 }
 
-/// Generates a real 16kHz mono FLAC file with gentle harmonic speech-like bursts for demo sessions.
-pub fn generate_demo_flac(
-    out_path: &Path,
-    duration_ms: i64,
-    speech_ranges: &[(i64, i64)],
-) -> Result<()> {
-    let total_samples =
-        (((duration_ms.max(1000) as u64) * (TARGET_SAMPLE_RATE as u64)) / 1000) as usize;
-    let mut pcm = vec![0i16; total_samples];
-    for &(start_ms, end_ms) in speech_ranges {
-        let s0 = (((start_ms.max(0) as u64) * (TARGET_SAMPLE_RATE as u64)) / 1000) as usize;
-        let s1 = ((((end_ms.max(start_ms) as u64) * (TARGET_SAMPLE_RATE as u64)) / 1000) as usize)
-            .min(total_samples);
-        for (idx, sample) in pcm[s0..s1].iter_mut().enumerate() {
-            let t = ((s0 + idx) as f32) / (TARGET_SAMPLE_RATE as f32);
-            let env = 0.55 + 0.45 * (t * 5.2).sin();
-            let tone = (2.0 * std::f32::consts::PI * 220.0 * t).sin() * 0.14
-                + (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.06;
-            *sample = ((tone * env).clamp(-1.0, 1.0) * 32767.0) as i16;
-        }
-    }
-    write_flac_i16(out_path, &pcm, TARGET_SAMPLE_RATE)
-}
-
 /// Playback controller managing `symphonia` decoding + `cpal` audio output with millisecond seek and speed control.
 pub struct PlayerController {
     emitter: EventEmitter,
     waveform_cache: Mutex<HashMap<PathBuf, Vec<f64>>>,
     active: Mutex<Option<ActivePlayback>>,
     play_gen: AtomicU64,
+    volume_bits: Arc<AtomicU64>,
 }
 
 struct ActivePlayback {
@@ -254,6 +230,7 @@ impl PlayerController {
             waveform_cache: Mutex::new(HashMap::new()),
             active: Mutex::new(None),
             play_gen: AtomicU64::new(0),
+            volume_bits: Arc::new(AtomicU64::new(1.0_f64.to_bits())),
         }
     }
 
@@ -314,13 +291,15 @@ impl PlayerController {
         let paused_c = paused.clone();
         let stopped_c = stopped.clone();
         let rate_c = rate_bits.clone();
+        let volume_c = self.volume_bits.clone();
         let cur_c = current_ms_atomic.clone();
 
         let join = thread::Builder::new()
             .name("echo-player".to_owned())
             .spawn(move || {
                 run_playback_loop(
-                    sid, decoded, safe_start, total_ms, rate_c, paused_c, stopped_c, cur_c, emitter,
+                    sid, decoded, safe_start, total_ms, rate_c, volume_c, paused_c, stopped_c,
+                    cur_c, emitter,
                 );
             })?;
 
@@ -402,6 +381,17 @@ impl PlayerController {
         }
     }
 
+    /// Updates playback output gain (`0.0..=1.5`), taking effect immediately for active streams.
+    pub fn set_volume(&self, volume: f64) {
+        let clamped = volume.clamp(0.0, 1.5);
+        self.volume_bits.store(clamped.to_bits(), Ordering::SeqCst);
+    }
+
+    /// Returns the current playback output gain (`0.0..=1.5`).
+    pub fn volume(&self) -> f64 {
+        f64::from_bits(self.volume_bits.load(Ordering::SeqCst)).clamp(0.0, 1.5)
+    }
+
     /// Stops playback immediately.
     pub fn stop(&self) {
         self.play_gen.fetch_add(1, Ordering::SeqCst);
@@ -450,6 +440,7 @@ fn run_playback_loop(
     start_ms: i64,
     total_ms: i64,
     rate_bits: Arc<AtomicU64>,
+    volume_bits: Arc<AtomicU64>,
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     current_ms_atomic: Arc<AtomicU64>,
@@ -465,6 +456,7 @@ fn run_playback_loop(
         samples.clone(),
         src_rate,
         rate_bits.clone(),
+        volume_bits,
         paused.clone(),
         stopped.clone(),
         finished.clone(),
@@ -519,10 +511,12 @@ fn run_playback_loop(
     drop(cpal_stream);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_open_cpal_output(
     samples: Arc<Vec<f32>>,
     src_rate: f64,
     rate_bits: Arc<AtomicU64>,
+    volume_bits: Arc<AtomicU64>,
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
@@ -548,6 +542,7 @@ fn try_open_cpal_output(
         }
 
         let speed = f64::from_bits(rate_bits.load(Ordering::Relaxed)).clamp(0.5, 3.0);
+        let gain = f64::from_bits(volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.5) as f32;
         let step = (src_rate * speed) / out_rate;
         let mut pos = pos_cursor.lock().unwrap();
         let frames = out_len / out_channels.max(1);
@@ -561,7 +556,7 @@ fn try_open_cpal_output(
                 let s1 = samples.get(idx + 1).copied().unwrap_or(s0);
                 let frac = (*pos - (idx as f64)) as f32;
                 *pos += step;
-                s0 + (s1 - s0) * frac
+                ((s0 + (s1 - s0) * frac) * gain).clamp(-1.0, 1.0)
             };
             for ch in 0..out_channels {
                 write_sample(f * out_channels + ch, sample);

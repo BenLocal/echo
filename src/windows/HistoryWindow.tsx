@@ -1,5 +1,5 @@
 import { Scroll, Text, View, signal, type InputRef, type JSX } from "nsh";
-import { Button, Input } from "nsh/base";
+import { Button, Input, Slider } from "nsh/base";
 import { Menu, currentWindow } from "nsh/desktop";
 import type { SegmentDto, SessionSummary } from "echo-native";
 import { ExportModal } from "../components/ExportModal";
@@ -24,10 +24,11 @@ import {
   interimStartMs,
   interimText,
   isPlaying,
-  loadDemoSessions,
   onlyBookmarked,
   openExportModal,
+  playbackMuted,
   playbackRate,
+  playbackVolume,
   recSessionId,
   recState,
   renameActiveSession,
@@ -37,6 +38,7 @@ import {
   segments,
   selectSession,
   sessions,
+  setPlaybackVolume,
   settingsOpen,
   skipBy,
   startRecording,
@@ -44,6 +46,7 @@ import {
   theme,
   toggleInputSource,
   togglePlayPause,
+  togglePlaybackMute,
   toggleSegmentBookmark,
   toggleTheme,
   updateSearchQuery,
@@ -551,7 +554,7 @@ function EmptyWorkspace() {
         还没有录音会话
       </Text>
       <Text style={{ fontSize: 13, color: colors().muted, textAlign: "center", maxWidth: 360 }}>
-        点击左侧或下方的「开始录音」即可实时转写字幕并落盘音频；也可以先加载示例会话体验全文检索与波形定位回放。
+        点击左侧或下方的「开始录音」即可实时转写字幕并落盘音频，支持全文检索与波形定位回放。
       </Text>
       <View style={{ flexDirection: "row", gap: 10, marginTop: 4 }}>
         <Button
@@ -571,24 +574,6 @@ function EmptyWorkspace() {
           <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors().canvas }}>
             开始录音
           </Text>
-        </Button>
-
-        <Button
-          testID="load-demo-btn"
-          onPress={() => void loadDemoSessions()}
-          style={{
-            height: 34,
-            paddingHorizontal: 14,
-            borderRadius: 6,
-            borderWidth: 1,
-            borderColor: colors().border,
-            backgroundColor: colors().surface,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-          hoverStyle={{ backgroundColor: colors().surfaceHover }}
-        >
-          <Text style={{ fontSize: 12.5, color: colors().fg }}>加载示例会话</Text>
         </Button>
       </View>
     </View>
@@ -969,6 +954,77 @@ function SessionWorkspace() {
                 {playbackRate()}x
               </Text>
             </Button>
+
+            {/* Playback Volume Control */}
+            <View
+              style={{
+                height: 28,
+                paddingHorizontal: 8,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: colors().border,
+                backgroundColor: colors().canvas,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+              }}
+            >
+              <Button
+                testID="playback-mute-btn"
+                accessibilityLabel="静音或取消静音"
+                onPress={() => void togglePlaybackMute()}
+                style={{
+                  width: 20,
+                  height: 20,
+                  borderRadius: 4,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+                hoverStyle={{ backgroundColor: colors().surfaceHover }}
+              >
+                <SvgIcon
+                  name={playbackMuted() || playbackVolume() === 0 ? "volume-mute" : "volume"}
+                  size={13}
+                  color={() => (playbackMuted() || playbackVolume() === 0 ? colors().rec : colors().muted)}
+                />
+              </Button>
+
+              <View style={{ width: 84 }}>
+                <Slider
+                  testID="playback-volume-slider"
+                  accessibilityLabel="播放音量"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={playbackMuted() ? 0 : Math.round(playbackVolume() * 100)}
+                  onChange={({ value }) => {
+                    const v = Array.isArray(value) ? value[0] : value;
+                    void setPlaybackVolume(v / 100);
+                  }}
+                  trackStyle={{ height: 22, justifyContent: "center" }}
+                  indicatorStyle={{
+                    height: 4,
+                    borderRadius: 999,
+                    backgroundColor: colors().surfaceHover,
+                  }}
+                  rangeStyle={{ borderRadius: 999, backgroundColor: colors().fg }}
+                  thumbStyle={{
+                    width: 12,
+                    height: 12,
+                    borderRadius: 999,
+                    backgroundColor: colors().fg,
+                  }}
+                />
+              </View>
+
+              <Text
+                testID="playback-volume-label"
+                class="tabular-nums font-mono"
+                style={{ fontSize: 11, color: colors().muted, minWidth: 32, textAlign: "right" }}
+              >
+                {playbackMuted() ? 0 : Math.round(playbackVolume() * 100)}%
+              </Text>
+            </View>
           </View>
 
           <Text

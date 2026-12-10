@@ -75,6 +75,8 @@ export const isScrubbing = signal<boolean>(false);
 export const playbackSessionId = signal<string | null>(null);
 export const currentMs = signal<number>(0);
 export const playbackRate = signal<number>(1.0);
+export const playbackVolume = signal<number>(1.0);
+export const playbackMuted = signal<boolean>(false);
 
 // System & storage metadata signals
 export const devices = signal<AudioDeviceDto[]>([]);
@@ -555,12 +557,39 @@ export async function skipBy(deltaMs: number) {
   }
 }
 
+let lastNonZeroVolume = 1.0;
+
 export async function cyclePlaybackRate() {
   const speeds = [0.75, 1.0, 1.25, 1.5, 2.0];
   const idx = speeds.indexOf(playbackRate());
   const next = speeds[(idx + 1) % speeds.length];
   playbackRate.set(next);
   await EchoNative.setPlaybackRate(next);
+}
+
+export async function setPlaybackVolume(volume: number) {
+  const clamped = Math.max(0, Math.min(1, volume));
+  playbackVolume.set(clamped);
+  if (clamped > 0.001) {
+    lastNonZeroVolume = clamped;
+    playbackMuted.set(false);
+  } else {
+    playbackMuted.set(true);
+  }
+  await EchoNative.setPlaybackVolume(clamped);
+}
+
+export async function togglePlaybackMute() {
+  if (playbackMuted() || playbackVolume() <= 0.001) {
+    const restore = lastNonZeroVolume > 0.001 ? lastNonZeroVolume : 0.8;
+    playbackMuted.set(false);
+    playbackVolume.set(restore);
+    await EchoNative.setPlaybackVolume(restore);
+  } else {
+    lastNonZeroVolume = playbackVolume();
+    playbackMuted.set(true);
+    await EchoNative.setPlaybackVolume(0);
+  }
 }
 
 export async function toggleTheme() {
@@ -713,20 +742,6 @@ export async function testCloudAsr() {
     const msg = `测试失败: ${(err as Error).message}`;
     cloudTestStatus.set(msg);
     showToast(msg);
-  }
-}
-
-export async function loadDemoSessions() {
-  try {
-    const list = await EchoNative.createDemoSessions();
-    sessions.set(list);
-    if (list.length > 0) {
-      await selectSession(list[0].id);
-    }
-    await refreshStorageAndModels();
-    showToast("已加载示例录音会话");
-  } catch (err) {
-    showToast(`加载示例失败: ${(err as Error).message}`);
   }
 }
 

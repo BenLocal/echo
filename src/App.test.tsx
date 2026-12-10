@@ -1,3 +1,4 @@
+import { EchoNative } from "echo-native";
 import { describe, expect, open, test } from "nsh/test";
 import {
   quantizeVolume,
@@ -6,8 +7,18 @@ import {
   trayIconForBucket,
 } from "./components/trayMeter";
 
+async function waitForSegments(sessionId: string, minCount: number, timeoutMs = 12_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const segs = await EchoNative.getSessionSegments(sessionId);
+    if (segs.length >= minCount) return segs;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return EchoNative.getSessionSegments(sessionId);
+}
+
 describe("Echo desktop application", () => {
-  test("loads demo sessions, filters by FTS search, and toggles bookmarks", async () => {
+  test("shows clean empty workspace without demo audio buttons and navigates settings", async () => {
     const app = await open("./App.tsx", {
       platform: "macos",
       width: 1120,
@@ -15,64 +26,9 @@ describe("Echo desktop application", () => {
     });
 
     await app.waitFor("id:history-window-root");
-    await app.waitUntil(() => app.shows("id:load-demo-btn") || app.shows("id:playback-clock"));
-
-    if (app.shows("id:load-demo-btn")) {
-      await app.press("id:load-demo-btn");
-    }
-
-    await app.waitFor("id:playback-clock");
-    await app.waitUntil(() => !app.texts().includes("0 个会话"));
-
-    // Search via FTS / substring and clear
-    await app.type("id:search-input", "Symphonia");
-    await app.waitUntil(() => app.texts().some((t) => t.includes("命中")));
-    await app.press("id:search-clear-btn");
-    await app.waitUntil(() => !app.texts().some((t) => t.includes("命中")));
-
-    // Toggle bookmark filter
-    await app.press("id:filter-bookmark-btn");
-    await app.press("id:filter-bookmark-btn");
-
-    // Delete an individual segment from a session and verify segment count decreases
-    await app.press("id:session-item-sess_standup");
-    await app.waitUntil(() => app.texts().includes("3 句"));
-    await app.press("label:删除录音片段 >> nth=0");
-    await app.waitUntil(() => app.texts().includes("2 句"));
-    await app.press("id:session-item-sess_echo_arch");
-  });
-
-  test("navigates all 4 settings tabs, toggles dark/light theme, and opens export modal", async () => {
-    const app = await open("./App.tsx", {
-      platform: "macos",
-      width: 1120,
-      height: 740,
-    });
-
-    await app.waitFor("id:history-window-root");
-    await app.waitUntil(() => app.shows("id:load-demo-btn") || app.shows("id:playback-clock"));
-
-    if (app.shows("id:load-demo-btn")) {
-      await app.press("id:load-demo-btn");
-      await app.waitFor("id:playback-clock");
-    }
-
-    // Export modal MD / SRT / TXT + clipboard copy
-    await app.press("id:open-export-btn");
-    await app.waitFor("id:export-modal");
-
-    await app.press("id:export-tab-srt");
-    await app.waitUntil(() => app.texts().some((t) => t.includes("-->")));
-
-    await app.press("id:export-tab-txt");
-    await app.press("id:export-tab-md");
-    await app.waitUntil(() => app.texts().some((t) => t.includes("# ")));
-
-    await app.press("id:copy-export-btn");
-    expect(app.clipboard()).toBeTruthy();
-
-    await app.press("id:close-export-btn");
-    await app.waitUntil(() => !app.shows("id:export-modal"));
+    await app.waitFor("id:empty-workspace");
+    await app.waitFor("id:empty-record-btn");
+    expect(app.shows("id:load-demo-btn")).toBe(false);
 
     // Settings 4 tabs & theme switch
     await app.press("id:open-settings-btn");
@@ -91,9 +47,77 @@ describe("Echo desktop application", () => {
 
     await app.press("id:settings-tab-storage");
     await app.waitUntil(() => app.texts().some((t) => t.includes("存储与快捷键")));
+    expect(app.shows("id:settings-load-demo-btn")).toBe(false);
 
     await app.press("id:settings-back-btn");
     await app.waitUntil(() => !app.shows("id:settings-view"));
+  });
+
+  test("searches recorded sessions, toggles playback mute, deletes segments, and exports", async () => {
+    await EchoNative.init();
+    const created = await EchoNative.startSession({
+      title: "集成测试会话",
+      sourceType: "mic",
+      codec: "FLAC 16kHz",
+      asrMode: "local",
+      localModel: "sensevoice",
+      simulateInput: true,
+    });
+    const polledSegs = await waitForSegments(created.id, 2);
+    expect(polledSegs.length).toBeGreaterThanOrEqual(2);
+    await EchoNative.stopSession(created.id);
+    const finalSegs = await EchoNative.getSessionSegments(created.id);
+
+    const app = await open("./App.tsx", {
+      platform: "macos",
+      width: 1120,
+      height: 740,
+    });
+
+    await app.waitFor("id:history-window-root");
+    await app.waitFor("id:playback-clock");
+    await app.waitUntil(() => !app.texts().includes("0 个会话"));
+
+    // Search via FTS / substring and clear
+    await app.type("id:search-input", "cpal");
+    await app.waitUntil(() => app.texts().some((t) => t.includes("命中")));
+    await app.press("id:search-clear-btn");
+    await app.waitUntil(() => !app.texts().some((t) => t.includes("命中")));
+
+    // Toggle bookmark filter
+    await app.press("id:filter-bookmark-btn");
+    await app.press("id:filter-bookmark-btn");
+
+    // Toggle playback mute & restore 100% volume
+    await app.waitFor("id:playback-mute-btn");
+    await app.waitUntil(() => app.texts().includes("100%"));
+    await app.press("id:playback-mute-btn");
+    await app.waitUntil(() => app.texts().includes("0%"));
+    await app.press("id:playback-mute-btn");
+    await app.waitUntil(() => app.texts().includes("100%"));
+
+    // Delete an individual segment and verify count drops by 1
+    const beforeCount = finalSegs.length;
+    await app.waitUntil(() => app.texts().includes(`${beforeCount} 句`));
+    await app.press("label:删除录音片段 >> nth=0");
+    await app.waitUntil(() => app.texts().includes(`${beforeCount - 1} 句`));
+
+    // Export modal MD / SRT / TXT + clipboard copy
+    await app.press("id:open-export-btn");
+    await app.waitFor("id:export-modal");
+
+    await app.press("id:export-tab-srt");
+    await app.waitUntil(() => app.texts().some((t) => t.includes("-->")));
+
+    await app.press("id:export-tab-txt");
+    await app.press("id:export-tab-md");
+    await app.waitUntil(() => app.texts().some((t) => t.includes("# ")));
+
+    await app.press("id:copy-export-btn");
+    expect(app.clipboard()).toBeTruthy();
+
+    await app.press("id:close-export-btn");
+    await app.waitUntil(() => !app.shows("id:export-modal"));
   });
 
   test("manages floating caption HUD controls and keeps running in tray on main window close", async () => {

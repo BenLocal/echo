@@ -29,7 +29,9 @@ export type IconName =
   | "database"
   | "more"
   | "folder"
-  | "trash";
+  | "trash"
+  | "volume"
+  | "volume-mute";
 
 interface IconSpec {
   stroke?: string[];
@@ -187,6 +189,16 @@ const ICONS: Record<IconName, IconSpec> = {
   },
   trash: {
     stroke: ["M3 6h18", "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6", "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"],
+  },
+  volume: {
+    stroke: [
+      "M11 5L6 9H2v6h4l5 4V5Z",
+      "M15.54 8.46a5 5 0 0 1 0 7.07",
+      "M19.07 4.93a10 10 0 0 1 0 14.14",
+    ],
+  },
+  "volume-mute": {
+    stroke: ["M11 5L6 9H2v6h4l5 4V5Z", "M23 9l-6 6", "M17 9l6 6"],
   },
 };
 

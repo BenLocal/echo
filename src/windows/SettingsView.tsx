@@ -29,7 +29,6 @@ import {
   hudSolid,
   inputSource,
   keepInBackground,
-  loadDemoSessions,
   localModel,
   localModels,
   micDevice,
@@ -1042,24 +1041,6 @@ function StoragePane() {
             hoverStyle={{ backgroundColor: colors().surfaceHover }}
           >
             <Text style={{ fontSize: 12, color: colors().fg }}>重建全文索引</Text>
-          </Button>
-
-          <Button
-            testID="settings-load-demo-btn"
-            onPress={() => void loadDemoSessions()}
-            style={{
-              height: 30,
-              paddingHorizontal: 12,
-              borderRadius: 6,
-              borderWidth: 1,
-              borderColor: colors().border,
-              backgroundColor: colors().surfaceElevated,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-            hoverStyle={{ backgroundColor: colors().surfaceHover }}
-          >
-            <Text style={{ fontSize: 12, color: colors().fg }}>加载示例会话</Text>
           </Button>
         </View>
       </View>

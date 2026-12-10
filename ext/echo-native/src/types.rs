@@ -296,7 +296,7 @@ pub struct StartSessionRequest {
     pub cloud_endpoint: Option<String>,
     /// Optional cloud API key override.
     pub cloud_api_key: Option<String>,
-    /// When `true`, synthesize deterministic demo audio/ASR input instead of opening hardware mic (used in headless tests).
+    /// When `true`, synthesize deterministic simulated test audio/ASR input instead of opening hardware mic (used in headless tests).
     pub simulate_input: Option<bool>,
 }
 

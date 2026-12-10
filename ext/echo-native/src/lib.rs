@@ -25,7 +25,7 @@ use crate::audio::writer::recover_unfinished_sessions;
 use crate::config::{load_config, resolve_data_dir, save_config};
 use crate::db::{Database, now_unix_ms};
 use crate::export::{format_export, write_export_file};
-use crate::player::{PlayerController, generate_demo_flac};
+use crate::player::PlayerController;
 use crate::types::{
     AppConfig, AudioDeviceDto, AudioTestStatusDto, CloudTestResultDto, ExportPreviewDto,
     InitResultDto, LocalModelDto, NativeEvent, SearchHitDto, SegmentDto, SessionSummary,
@@ -602,6 +602,17 @@ impl EchoNative {
         .map_err(|e| e.to_string())?
     }
 
+    /// Sets playback output volume (`0.0..=1.5`).
+    pub async fn set_playback_volume(volume: f64) -> Result<(), String> {
+        blocking(move || {
+            let rt = runtime()?;
+            rt.player.set_volume(volume);
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
     /// Renders export preview text and stats for `format` (`"md"`, `"srt"`, or `"txt"`).
     pub async fn preview_export(
         session_id: String,
@@ -788,17 +799,6 @@ impl EchoNative {
         .map_err(|e| e.to_string())?
     }
 
-    /// Seeds realistic demo sessions with real playable FLAC audio files when the database is empty (or on user request).
-    pub async fn create_demo_sessions() -> Result<Vec<SessionSummary>, String> {
-        blocking(|| {
-            let rt = runtime()?;
-            seed_demo_sessions(&rt.data_dir, &rt.db).map_err(|e| e.to_string())?;
-            rt.db.list_sessions(None, 200, 0).map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?
-    }
-
     /// Subscribes to native background events (`"audio_level"`, `"transcript_interim"`, `"transcript_final"`, `"session_state"`, `"playback_progress"`).
     pub fn on(
         event: String,
@@ -821,212 +821,6 @@ impl EchoNative {
             rt.unsubscribe(sub_id);
         })
     }
-}
-
-/// Inserts the 4 prototype sessions with real synthesized 16kHz FLAC recordings so playback & waveform work immediately.
-pub fn seed_demo_sessions(data_dir: &std::path::Path, db: &Database) -> anyhow::Result<()> {
-    let now = now_unix_ms();
-    let hour = 3_600_000_i64;
-    let day = 86_400_000_i64;
-
-    struct SeedItem<'a> {
-        id: &'a str,
-        title: &'a str,
-        source_type: &'a str,
-        asr_provider: &'a str,
-        started_at: i64,
-        duration_ms: i64,
-        segments: &'a [(i64, i64, &'a str, bool)],
-    }
-
-    let seeds = [
-        SeedItem {
-            id: "sess_echo_arch",
-            title: "Echo 音频引擎与 Symphonia 回放评审",
-            source_type: "mixed",
-            asr_provider: "sherpa-onnx",
-            started_at: now - 2 * hour,
-            duration_ms: 42_000,
-            segments: &[
-                (
-                    1_000,
-                    7_500,
-                    "这次我们把采集和解码统一定下来，采集与输出直接走 cpal，兼容 macOS CoreAudio 和 Linux PipeWire。",
-                    false,
-                ),
-                (
-                    8_200,
-                    15_000,
-                    "回放这边用 symphonia 做解封装和毫秒级 seek，这样用户点到哪一句字幕，播放器就能直接从那一毫秒起播。",
-                    true,
-                ),
-                (
-                    16_000,
-                    23_500,
-                    "需要留意的是 symphonia 默认不带纯 Rust Opus 解码器，如果首版想零 C 依赖，分片或者单文件优先用 FLAC 或 Ogg Vorbis。",
-                    true,
-                ),
-                (
-                    24_200,
-                    31_000,
-                    "单会话写一个音频文件确实最清爽，数据库里只存 sessions.audio_path 和每句字幕的 start_ms，不用维护复杂的跨片衔接。",
-                    false,
-                ),
-                (
-                    31_800,
-                    37_500,
-                    "检索方面用 SQLite WAL 模式加 FTS5 trigram 分词器，中英文混合子串检索基本在几毫秒内返回。",
-                    true,
-                ),
-                (
-                    38_000,
-                    41_500,
-                    "悬浮字幕条通过 NSH 的 panel 窗口和 floating 层级实现，未结束的识别结果用蓝色显示并允许纠正，定稿后再转为标准白色。",
-                    false,
-                ),
-            ],
-        },
-        SeedItem {
-            id: "sess_nsh_gtk",
-            title: "NSH 桌面端 GTK 4 与 AppKit 适配对齐",
-            source_type: "mic",
-            asr_provider: "sherpa-onnx",
-            started_at: now - 5 * hour,
-            duration_ms: 28_000,
-            segments: &[
-                (
-                    1_000,
-                    7_500,
-                    "今天主要核对 macOS AppKit 和 Linux GTK 4 在悬浮窗层级上的行为差异，特别是 Wayland 下置顶面板的权限边界。",
-                    false,
-                ),
-                (
-                    8_200,
-                    15_000,
-                    "托盘关闭主窗口后不能退出进程，通过设置 quitMode 为 explicit 并在 closePress 时隐藏窗口，Linux 和 macOS 都能常驻后台。",
-                    true,
-                ),
-                (
-                    15_800,
-                    22_000,
-                    "TSX 层的 Signals 只负责维护当前播放进度和字幕流，真正的音频线程和 SQLite 写入全部放在 Rust nshm 模块里避免阻塞 QuickJS。",
-                    false,
-                ),
-                (
-                    22_500,
-                    27_500,
-                    "视觉风格延续极简黑白灰和 1px 细边框，时间戳统一用等宽字体和 tabular-nums，保证播放滚动时数字不会左右抖动。",
-                    false,
-                ),
-            ],
-        },
-        SeedItem {
-            id: "sess_local_first",
-            title: "Local-First 桌面工具技术播客摘录",
-            source_type: "mixed",
-            asr_provider: "FunASR WS",
-            started_at: now - day - 2 * hour,
-            duration_ms: 26_000,
-            segments: &[
-                (
-                    1_000,
-                    7_000,
-                    "Many desktop utilities fail because they start with cloud sync before solving local latency and storage reliability.",
-                    false,
-                ),
-                (
-                    7_500,
-                    14_000,
-                    "把录音和字幕都留在本地磁盘有一个隐性好处：你不需要考虑敏感会议内容上传合规，而且搜索速度永远取决于本机 SSD。",
-                    true,
-                ),
-                (
-                    14_800,
-                    20_500,
-                    "如果以后确实要做统计分析或者导出报告，DuckDB 可以直接读取现成的 SQLite 数据库文件，不需要为了分析场景牺牲日常写入性能。",
-                    false,
-                ),
-                (
-                    21_000,
-                    25_500,
-                    "The best ambient recorder is the one you forget is running until you need to recall a specific sentence from three hours ago.",
-                    true,
-                ),
-            ],
-        },
-        SeedItem {
-            id: "sess_standup",
-            title: "周三产品需求同步与交互细节确认",
-            source_type: "mic",
-            asr_provider: "sherpa-onnx",
-            started_at: now - 3 * day,
-            duration_ms: 22_000,
-            segments: &[
-                (
-                    1_000,
-                    7_500,
-                    "历史工作区不要堆太多装饰卡片，左侧留给会话检索，右侧上方放波形时间轴，下方直接给到可点击的字幕阅读流。",
-                    false,
-                ),
-                (
-                    8_200,
-                    14_500,
-                    "导出格式首版支持 Markdown、SRT 和 TXT 就够用了，Markdown 里把带书签的句子自动加上标记方便整理。",
-                    true,
-                ),
-                (
-                    15_200,
-                    21_500,
-                    "快捷键先定三个高频操作：Command K 搜索、空格控制回放暂停、Command Shift B 给当前正在说的一句打书签。",
-                    false,
-                ),
-            ],
-        },
-    ];
-
-    for seed in seeds {
-        if db.get_session(seed.id)?.is_some() {
-            continue;
-        }
-        let rel_path = format!("audio/{}.flac", seed.id);
-        let full_path = data_dir.join(&rel_path);
-        let ranges: Vec<(i64, i64)> = seed.segments.iter().map(|s| (s.0, s.1)).collect();
-        generate_demo_flac(&full_path, seed.duration_ms, &ranges)?;
-        let byte_size = std::fs::metadata(&full_path)?.len() as i64;
-
-        db.create_session(
-            seed.id,
-            seed.title,
-            seed.source_type,
-            "completed",
-            "FLAC 16kHz",
-            seed.asr_provider,
-            &rel_path,
-            seed.started_at,
-        )?;
-        db.finalize_session(
-            seed.id,
-            &rel_path,
-            byte_size,
-            seed.started_at + seed.duration_ms,
-            seed.duration_ms,
-            "completed",
-        )?;
-
-        for &(start_ms, end_ms, text, bookmarked) in seed.segments {
-            db.insert_segment(
-                seed.id,
-                start_ms,
-                end_ms,
-                text,
-                Some(seed.source_type),
-                true,
-                bookmarked,
-            )?;
-        }
-    }
-
-    Ok(())
 }
 
 /// Exposes the native Echo module to TSX under `"echo-native"`.
@@ -1644,5 +1438,24 @@ mod tests {
         for (_, start_ms, end_ms) in &finals {
             assert!(end_ms > start_ms, "invalid range {start_ms}..{end_ms}");
         }
+    }
+
+    #[test]
+    fn player_volume_clamps_and_persists() {
+        use crate::player::PlayerController;
+        use std::sync::Arc;
+
+        let emitter: crate::audio::capture::EventEmitter = Arc::new(|_| {});
+        let player = PlayerController::new(emitter);
+        assert!((player.volume() - 1.0).abs() < 1e-6);
+
+        player.set_volume(0.35);
+        assert!((player.volume() - 0.35).abs() < 1e-6);
+
+        player.set_volume(-0.5);
+        assert!((player.volume() - 0.0).abs() < 1e-6);
+
+        player.set_volume(2.8);
+        assert!((player.volume() - 1.5).abs() < 1e-6);
     }
 }
