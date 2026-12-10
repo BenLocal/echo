@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <linearGradient id="bg-grad" x1="512" y1="32" x2="512" y2="992" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#141418"/>
+      <stop offset="100%" stop-color="#09090B"/>
+    </linearGradient>
+
+    <radialGradient id="top-sheen" cx="50%" cy="0%" r="75%" fx="50%" fy="0%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="border-grad" x1="512" y1="32" x2="512" y2="992" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3F3F46" stop-opacity="0.9"/>
+      <stop offset="30%" stop-color="#27272A" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#18181B" stop-opacity="0.95"/>
+    </linearGradient>
+
+    <radialGradient id="rec-glow" cx="325" cy="512" r="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E5484D" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#E5484D" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Squircle container -->
+  <rect x="32" y="32" width="960" height="960" rx="216" fill="url(#bg-grad)"/>
+  <rect x="32" y="32" width="960" height="960" rx="216" fill="url(#top-sheen)"/>
+  <rect x="33" y="33" width="958" height="958" rx="215" stroke="url(#border-grad)" stroke-width="2"/>
+
+  <!-- Subtle recording core glow -->
+  <circle cx="325" cy="512" r="110" fill="url(#rec-glow)"/>
+
+  <!-- Recording dot -->
+  <circle cx="325" cy="512" r="52" fill="#E5484D"/>
+
+  <!-- Concentric echo wave arcs (-42 deg to +42 deg) -->
+  <path d="M 443.90 404.94 A 160 160 0 0 1 443.90 619.06"
+        stroke="#FAFAFA" stroke-width="52" stroke-linecap="round" stroke-opacity="1.0"/>
+  <path d="M 533.08 324.64 A 280 280 0 0 1 533.08 699.36"
+        stroke="#E4E4E7" stroke-width="52" stroke-linecap="round" stroke-opacity="0.68"/>
+  <path d="M 622.26 244.35 A 400 400 0 0 1 622.26 779.65"
+        stroke="#A1A1AA" stroke-width="52" stroke-linecap="round" stroke-opacity="0.36"/>
+</svg>

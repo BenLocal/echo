@@ -1,0 +1,4186 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Echo UI Prototype</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500&family=Geist:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --stage-bg: #050507;
+      --canvas: #0a0a0a;
+      --surface: #111111;
+      --surface-elevated: #141416;
+      --surface-hover: #18181b;
+      --surface-active: #1d1d21;
+      --border: #262626;
+      --border-strong: #3a3a3f;
+      --fg: #ededed;
+      --fg-secondary: #b4b4bc;
+      --muted: #888888;
+      --muted-dim: #5c5c63;
+      --rec: #e5484d;
+      --rec-soft: rgba(229, 72, 77, 0.14);
+      --rec-border: rgba(229, 72, 77, 0.36);
+      --bookmark: #f5a623;
+      --bookmark-soft: rgba(245, 166, 35, 0.14);
+      --pending: #60a5fa;
+      --pending-soft: rgba(96, 165, 250, 0.14);
+      --caption-final: var(--fg);
+      --caption-pending: var(--pending);
+      --menubar-bg: rgba(12, 12, 14, 0.78);
+      --hud-bg: rgba(12, 12, 14, 0.86);
+      --hud-bg-solid: rgba(12, 12, 14, 0.96);
+      --shadow-window: 0 28px 70px rgba(0, 0, 0, 0.65), 0 0 0 1px var(--border);
+      --shadow-popover: 0 18px 42px rgba(0, 0, 0, 0.6), 0 0 0 1px var(--border);
+      --wave-idle: #2d2d32;
+      --wave-played: #e5e5ea;
+      --wave-hover: #52525b;
+      --mark-bg: rgba(245, 166, 35, 0.24);
+      --mark-fg: #fde68a;
+      --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif;
+      --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+      --radius-sm: 6px;
+      --radius-md: 8px;
+      --radius-lg: 12px;
+    }
+
+    html[data-theme="light"] {
+      --stage-bg: #ececef;
+      --canvas: #fafafa;
+      --surface: #ffffff;
+      --surface-elevated: #ffffff;
+      --surface-hover: #f4f4f6;
+      --surface-active: #ececf0;
+      --border: #e4e4e7;
+      --border-strong: #d4d4d8;
+      --fg: #111111;
+      --fg-secondary: #3f3f46;
+      --muted: #666666;
+      --muted-dim: #9ca3af;
+      --rec: #dc2626;
+      --rec-soft: rgba(220, 38, 38, 0.10);
+      --rec-border: rgba(220, 38, 38, 0.30);
+      --bookmark: #d97706;
+      --bookmark-soft: rgba(217, 119, 6, 0.12);
+      --pending: #0284c7;
+      --pending-soft: rgba(2, 132, 199, 0.10);
+      --menubar-bg: rgba(255, 255, 255, 0.82);
+      --hud-bg: rgba(250, 250, 250, 0.88);
+      --hud-bg-solid: rgba(255, 255, 255, 0.97);
+      --shadow-window: 0 24px 60px rgba(15, 23, 42, 0.12), 0 0 0 1px var(--border);
+      --shadow-popover: 0 16px 36px rgba(15, 23, 42, 0.14), 0 0 0 1px var(--border);
+      --wave-idle: #d4d4d8;
+      --wave-played: #18181b;
+      --wave-hover: #a1a1aa;
+      --mark-bg: rgba(245, 158, 11, 0.22);
+      --mark-fg: #78350f;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--stage-bg);
+      color: var(--fg);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    button, input, textarea {
+      font-family: inherit;
+      color: inherit;
+    }
+
+    button {
+      background: none;
+      border: none;
+      padding: 0;
+      cursor: pointer;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--fg);
+      outline-offset: 2px;
+    }
+
+    .tabular {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: var(--border);
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: var(--border-strong);
+    }
+
+    /* Reusable compact icon buttons */
+    .icon-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--muted);
+      transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+      flex-shrink: 0;
+    }
+
+    .icon-btn:hover {
+      background: var(--surface-hover);
+      border-color: var(--border);
+      color: var(--fg);
+    }
+
+    .icon-btn.bordered {
+      background: var(--canvas);
+      border-color: var(--border);
+      color: var(--fg-secondary);
+    }
+
+    .icon-btn.bordered:hover {
+      background: var(--surface-hover);
+      border-color: var(--border-strong);
+      color: var(--fg);
+    }
+
+    .icon-btn.active {
+      background: var(--surface-active);
+      border-color: var(--border-strong);
+      color: var(--fg);
+    }
+
+    .icon-btn.bookmarked {
+      color: var(--bookmark);
+      background: var(--bookmark-soft);
+      border-color: rgba(245, 166, 35, 0.32);
+    }
+
+    .icon-btn-sm {
+      width: 24px;
+      height: 24px;
+    }
+
+    /* 1. Top System Menu Bar */
+    .menubar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 30px;
+      background: var(--menubar-bg);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      z-index: 40;
+      font-size: 12.5px;
+    }
+
+    .menubar-app {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 600;
+      color: var(--fg);
+    }
+
+    .menubar-right {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .menubar-icon-btn {
+      width: 24px;
+      height: 21px;
+      border-radius: 4px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--muted);
+      border: 1px solid transparent;
+      transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+
+    .menubar-icon-btn:hover {
+      background: var(--surface-hover);
+      color: var(--fg);
+    }
+
+    .menubar-icon-btn.active {
+      color: var(--fg);
+      background: var(--surface-hover);
+      border-color: var(--border);
+    }
+
+    .tray-trigger {
+      height: 22px;
+      padding: 0 7px;
+      border-radius: 5px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--fg);
+      transition: background 120ms ease;
+    }
+
+    .tray-trigger:hover, .tray-trigger[aria-expanded="true"] {
+      background: var(--surface-hover);
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--muted-dim);
+      flex-shrink: 0;
+    }
+
+    .status-dot.recording {
+      background: var(--rec);
+      box-shadow: 0 0 0 3px var(--rec-soft);
+      animation: pulse-rec 1.6s ease-in-out infinite;
+    }
+
+    .status-dot.paused {
+      background: var(--bookmark);
+    }
+
+    @keyframes pulse-rec {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.45; }
+    }
+
+    .menubar-clock {
+      color: var(--muted);
+      font-size: 11px;
+      padding-left: 6px;
+    }
+
+    /* Tray Popover */
+    .tray-popover {
+      position: fixed;
+      top: 34px;
+      right: 14px;
+      width: 240px;
+      background: var(--surface-elevated);
+      border-radius: 10px;
+      box-shadow: var(--shadow-popover);
+      padding: 6px;
+      z-index: 60;
+      display: none;
+    }
+
+    .tray-popover.open {
+      display: block;
+    }
+
+    .tray-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 8px 9px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 5px;
+    }
+
+    .tray-status-wrap {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      font-weight: 500;
+    }
+
+    .tray-timer {
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .tray-action {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 8px;
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+      color: var(--fg);
+      text-align: left;
+      transition: background 100ms ease;
+    }
+
+    .tray-action:hover {
+      background: var(--surface-hover);
+    }
+
+    .tray-action:disabled {
+      color: var(--muted-dim);
+      cursor: not-allowed;
+    }
+
+    .tray-action:disabled:hover {
+      background: transparent;
+    }
+
+    .tray-action-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .tray-action-left svg {
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .tray-action-hint {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .tray-divider {
+      height: 1px;
+      background: var(--border);
+      margin: 5px 0;
+    }
+
+    /* Desktop Stage */
+    .stage {
+      position: relative;
+      height: 100vh;
+      padding: 44px 20px 20px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: center;
+      overflow: hidden;
+    }
+
+    .stage-empty-state {
+      position: absolute;
+      inset: 28px 0 0 0;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      color: var(--muted);
+      text-align: center;
+      padding: 24px;
+    }
+
+    .stage-empty-state.visible {
+      display: flex;
+    }
+
+    .stage-empty-title {
+      color: var(--fg);
+      font-size: 14px;
+      font-weight: 500;
+    }
+
+    .stage-empty-desc {
+      max-width: 320px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    /* 2. Main History & Playback Window */
+    .app-window {
+      width: 100%;
+      max-width: 1140px;
+      height: calc(100vh - 118px);
+      min-height: 520px;
+      background: var(--canvas);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-window);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .app-window.hidden {
+      display: none;
+    }
+
+    .window-titlebar {
+      height: 42px;
+      flex-shrink: 0;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+    }
+
+    .traffic-lights {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 72px;
+    }
+
+    .traffic-dot {
+      width: 12px;
+      height: 12px;
+      border-radius: 999px;
+      border: 1px solid rgba(0, 0, 0, 0.15);
+      transition: filter 120ms ease;
+    }
+
+    .traffic-dot.close { background: #ff5f57; }
+    .traffic-dot.min { background: #febc2e; }
+    .traffic-dot.max { background: #28c840; }
+    .traffic-dot:hover { filter: brightness(1.1); }
+
+    .window-title-center {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--fg);
+      letter-spacing: -0.01em;
+    }
+
+    .window-title-right {
+      width: 72px;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+    }
+
+    .window-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+    }
+
+    .window-body.hidden,
+    .settings-view.hidden {
+      display: none;
+    }
+
+    /* Settings Page */
+    .settings-view {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      background: var(--canvas);
+    }
+
+    .settings-nav {
+      width: 214px;
+      flex-shrink: 0;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      padding: 12px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .settings-nav-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 2px 4px 10px;
+      margin-bottom: 4px;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--fg);
+    }
+
+    .settings-nav-item {
+      width: 100%;
+      height: 32px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 12.5px;
+      color: var(--muted);
+      text-align: left;
+      transition: background 100ms ease, color 100ms ease, border-color 100ms ease;
+    }
+
+    .settings-nav-item:hover {
+      background: var(--surface-hover);
+      color: var(--fg);
+    }
+
+    .settings-nav-item.active {
+      background: var(--surface-active);
+      border-color: var(--border);
+      color: var(--fg);
+      font-weight: 500;
+    }
+
+    .settings-content {
+      flex: 1;
+      min-width: 0;
+      overflow-y: auto;
+      padding: 22px 28px 40px;
+    }
+
+    .settings-pane {
+      max-width: 640px;
+      display: none;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .settings-pane.active {
+      display: flex;
+    }
+
+    .settings-section {
+      display: flex;
+      flex-direction: column;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      overflow: hidden;
+    }
+
+    .settings-section-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--fg);
+      margin-bottom: 8px;
+    }
+
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .setting-row:last-child {
+      border-bottom: none;
+    }
+
+    .setting-row-col {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 10px;
+    }
+
+    .setting-info {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .setting-label {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--fg);
+    }
+
+    .setting-desc {
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .segmented {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: var(--radius-sm);
+      background: var(--canvas);
+      border: 1px solid var(--border);
+      gap: 2px;
+      flex-shrink: 0;
+    }
+
+    .seg-btn {
+      height: 24px;
+      padding: 0 10px;
+      border-radius: 4px;
+      font-size: 11.5px;
+      color: var(--muted);
+      transition: background 110ms ease, color 110ms ease;
+      white-space: nowrap;
+    }
+
+    .seg-btn:hover {
+      color: var(--fg);
+    }
+
+    .seg-btn.active {
+      background: var(--surface-active);
+      color: var(--fg);
+      font-weight: 500;
+      box-shadow: 0 0 0 1px var(--border);
+    }
+
+    .toggle-switch {
+      position: relative;
+      width: 36px;
+      height: 20px;
+      border-radius: 999px;
+      background: var(--canvas);
+      border: 1px solid var(--border-strong);
+      flex-shrink: 0;
+      transition: background 140ms ease, border-color 140ms ease;
+    }
+
+    .toggle-switch::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 14px;
+      height: 14px;
+      border-radius: 999px;
+      background: var(--muted);
+      transition: transform 140ms ease, background 140ms ease;
+    }
+
+    .toggle-switch[aria-checked="true"] {
+      background: var(--fg);
+      border-color: var(--fg);
+    }
+
+    .toggle-switch[aria-checked="true"]::after {
+      transform: translateX(16px);
+      background: var(--canvas);
+    }
+
+    .setting-select,
+    .setting-input {
+      height: 30px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--canvas);
+      color: var(--fg);
+      font-size: 12px;
+    }
+
+    .setting-select {
+      min-width: 210px;
+      cursor: pointer;
+    }
+
+    .setting-input {
+      width: 100%;
+    }
+
+    .setting-select:focus,
+    .setting-input:focus {
+      outline: none;
+      border-color: var(--border-strong);
+    }
+
+    .input-with-action {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      width: 100%;
+    }
+
+    .range-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .range-slider {
+      width: 150px;
+      accent-color: var(--fg);
+      cursor: pointer;
+    }
+
+    .model-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--canvas);
+    }
+
+    .model-card.active {
+      border-color: var(--border-strong);
+    }
+
+    .model-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .model-name {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--fg);
+    }
+
+    .model-sub {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .status-pill-ok {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--fg-secondary);
+    }
+
+    .dot-ok {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: #22c55e;
+    }
+
+    .storage-bar {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--canvas);
+      border: 1px solid var(--border);
+      overflow: hidden;
+      display: flex;
+    }
+
+    .storage-seg-audio {
+      width: 74%;
+      background: var(--fg);
+    }
+
+    .storage-seg-db {
+      width: 8%;
+      background: var(--bookmark);
+    }
+
+    .shortcut-kbd {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--canvas);
+      font-size: 11px;
+      color: var(--fg-secondary);
+    }
+
+    .color-picker-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .color-swatch {
+      width: 18px;
+      height: 18px;
+      border-radius: 999px;
+      border: 1px solid rgba(128, 128, 128, 0.35);
+      transition: transform 100ms ease, box-shadow 100ms ease;
+    }
+
+    .color-swatch:hover {
+      transform: scale(1.1);
+    }
+
+    .color-swatch.active {
+      box-shadow: 0 0 0 2px var(--surface), 0 0 0 3.5px var(--fg);
+    }
+
+    .color-input-native {
+      width: 22px;
+      height: 22px;
+      padding: 0;
+      border: 1px solid var(--border-strong);
+      border-radius: 5px;
+      background: var(--canvas);
+      cursor: pointer;
+      overflow: hidden;
+    }
+
+    .color-input-native::-webkit-color-swatch-wrapper {
+      padding: 2px;
+    }
+
+    .color-input-native::-webkit-color-swatch {
+      border: none;
+      border-radius: 3px;
+    }
+
+    .color-preview-box {
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--canvas);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    .color-preview-final {
+      color: var(--caption-final);
+    }
+
+    .color-preview-pending {
+      color: var(--caption-pending);
+    }
+
+    /* Left Sidebar */
+    .sidebar {
+      width: 272px;
+      flex-shrink: 0;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .sidebar-controls {
+      padding: 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .search-box {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .search-icon {
+      position: absolute;
+      left: 10px;
+      color: var(--muted);
+      pointer-events: none;
+    }
+
+    .search-input {
+      width: 100%;
+      height: 32px;
+      background: var(--canvas);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 0 42px 0 30px;
+      font-size: 12px;
+      color: var(--fg);
+      transition: border-color 120ms ease;
+    }
+
+    .search-input::placeholder {
+      color: var(--muted-dim);
+    }
+
+    .search-input:focus {
+      outline: none;
+      border-color: var(--border-strong);
+    }
+
+    .search-kbd {
+      position: absolute;
+      right: 7px;
+      font-size: 10px;
+      color: var(--muted);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 1px 5px;
+      pointer-events: none;
+    }
+
+    .search-clear {
+      position: absolute;
+      right: 7px;
+      width: 18px;
+      height: 18px;
+      border-radius: 4px;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      color: var(--muted);
+    }
+
+    .search-clear.visible {
+      display: inline-flex;
+    }
+
+    .search-clear:hover {
+      background: var(--surface-hover);
+      color: var(--fg);
+    }
+
+    .record-control-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .btn {
+      height: 32px;
+      padding: 0 11px;
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--fg);
+      transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+      white-space: nowrap;
+    }
+
+    .btn:hover {
+      background: var(--surface-hover);
+      border-color: var(--border-strong);
+    }
+
+    .btn-primary {
+      background: var(--fg);
+      color: var(--canvas);
+      border-color: var(--fg);
+    }
+
+    .btn-primary:hover {
+      opacity: 0.9;
+      background: var(--fg);
+      border-color: var(--fg);
+    }
+
+    .btn-recording {
+      background: var(--rec-soft);
+      color: var(--rec);
+      border-color: var(--rec-border);
+    }
+
+    .btn-recording:hover {
+      background: rgba(229, 72, 77, 0.22);
+      border-color: var(--rec);
+    }
+
+    .btn-sm {
+      height: 26px;
+      padding: 0 9px;
+      font-size: 11px;
+    }
+
+    .source-toggle-btn {
+      width: 32px;
+      height: 32px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--canvas);
+      color: var(--fg-secondary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+    }
+
+    .source-toggle-btn:hover {
+      background: var(--surface-hover);
+      border-color: var(--border-strong);
+      color: var(--fg);
+    }
+
+    .source-toggle-btn.mixed {
+      color: var(--fg);
+      border-color: var(--border-strong);
+    }
+
+    .session-list-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px;
+    }
+
+    .session-group-label {
+      padding: 8px 8px 4px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+
+    .session-item {
+      width: 100%;
+      text-align: left;
+      padding: 9px 10px;
+      border-radius: var(--radius-md);
+      border: 1px solid transparent;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-bottom: 2px;
+      transition: background 100ms ease, border-color 100ms ease;
+    }
+
+    .session-item:hover {
+      background: var(--surface-hover);
+    }
+
+    .session-item.active {
+      background: var(--surface-active);
+      border-color: var(--border);
+    }
+
+    .session-item-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .session-item-title {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--fg);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .session-item-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .session-item-snippet {
+      font-size: 11px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .search-summary {
+      padding: 6px 8px 4px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    /* Right Workspace */
+    .workspace {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: var(--canvas);
+    }
+
+    .workspace-header {
+      padding: 13px 22px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-shrink: 0;
+    }
+
+    .workspace-title-area {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .session-title-input {
+      width: 100%;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      padding: 2px 6px;
+      margin-left: -6px;
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--fg);
+      letter-spacing: -0.01em;
+    }
+
+    .session-title-input:hover {
+      border-color: var(--border);
+    }
+
+    .session-title-input:focus {
+      outline: none;
+      background: var(--surface);
+      border-color: var(--border-strong);
+    }
+
+    .workspace-meta-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .meta-icon-pair {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      color: var(--muted);
+    }
+
+    .workspace-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    /* Waveform & Audio Player */
+    .player-panel {
+      padding: 14px 22px 11px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .waveform-wrap {
+      position: relative;
+      height: 64px;
+      width: 100%;
+      border-radius: var(--radius-sm);
+      background: var(--canvas);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      overflow: hidden;
+    }
+
+    #waveformCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .waveform-hover-time {
+      position: absolute;
+      top: 4px;
+      padding: 1px 5px;
+      border-radius: 3px;
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      font-size: 10px;
+      color: var(--fg);
+      pointer-events: none;
+      opacity: 0;
+      transform: translateX(-50%);
+      transition: opacity 80ms ease;
+    }
+
+    .waveform-wrap:hover .waveform-hover-time {
+      opacity: 1;
+    }
+
+    .player-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .player-left {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .play-btn {
+      width: 30px;
+      height: 30px;
+      border-radius: 999px;
+      background: var(--fg);
+      color: var(--canvas);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-right: 4px;
+      transition: opacity 120ms ease;
+    }
+
+    .play-btn:hover {
+      opacity: 0.88;
+    }
+
+    .speed-btn {
+      height: 26px;
+      padding: 0 7px;
+      border-radius: var(--radius-sm);
+      font-size: 11px;
+      color: var(--muted);
+      transition: background 110ms ease, color 110ms ease;
+    }
+
+    .speed-btn:hover {
+      background: var(--surface-hover);
+      color: var(--fg);
+    }
+
+    .player-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .time-readout {
+      font-size: 12px;
+      color: var(--fg-secondary);
+    }
+
+    .time-readout-muted {
+      color: var(--muted);
+    }
+
+    /* Transcript Reading Stream */
+    .transcript-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 16px 22px 48px;
+    }
+
+    .transcript-column {
+      max-width: 72ch;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .segment-row {
+      position: relative;
+      display: grid;
+      grid-template-columns: 68px 1fr auto;
+      gap: 14px;
+      align-items: baseline;
+      padding: 9px 12px;
+      border-radius: var(--radius-md);
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: background 100ms ease, border-color 100ms ease;
+    }
+
+    .segment-row:hover {
+      background: var(--surface);
+      border-color: var(--border);
+    }
+
+    .segment-row.interim-segment {
+      cursor: default;
+    }
+
+    .segment-row.interim-segment:hover {
+      background: transparent;
+      border-color: transparent;
+    }
+
+    .segment-row.unfinalized::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 9px;
+      bottom: 9px;
+      width: 2px;
+      border-radius: 2px;
+      background: var(--caption-pending);
+    }
+
+    .segment-row.unfinalized .segment-actions {
+      opacity: 1;
+    }
+
+    .pending-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--caption-pending);
+      display: inline-block;
+    }
+
+    .segment-row.playing {
+      background: var(--surface);
+      border-color: var(--border-strong);
+    }
+
+    .segment-row.playing::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 8px;
+      bottom: 8px;
+      width: 2px;
+      border-radius: 2px;
+      background: var(--rec);
+    }
+
+    .segment-row.bookmarked {
+      background: rgba(245, 166, 35, 0.04);
+    }
+
+    .segment-time {
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.65;
+    }
+
+    .segment-row.playing .segment-time {
+      color: var(--rec);
+      font-weight: 500;
+    }
+
+    .segment-text {
+      font-size: 14px;
+      line-height: 1.65;
+      color: var(--caption-final);
+      user-select: text;
+      word-break: break-word;
+      transition: color 180ms ease;
+    }
+
+    .segment-text.unfinalized {
+      color: var(--caption-pending);
+    }
+
+    .segment-actions {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+      opacity: 0;
+      transition: opacity 100ms ease;
+    }
+
+    .segment-row:hover .segment-actions,
+    .segment-row.bookmarked .segment-actions,
+    .segment-row:focus-within .segment-actions {
+      opacity: 1;
+    }
+
+    mark {
+      background: var(--mark-bg);
+      color: var(--mark-fg);
+      border-radius: 3px;
+      padding: 0 2px;
+    }
+
+    .empty-segments {
+      padding: 36px 12px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    /* 3. Floating Live Caption HUD */
+    .caption-hud {
+      position: fixed;
+      left: 50%;
+      bottom: 18px;
+      transform: translateX(-50%);
+      width: min(640px, calc(100vw - 24px));
+      background: var(--hud-bg);
+      backdrop-filter: blur(22px);
+      -webkit-backdrop-filter: blur(22px);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      box-shadow: var(--shadow-popover);
+      z-index: 50;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .caption-hud.solid {
+      background: var(--hud-bg-solid);
+    }
+
+    .caption-hud.hidden {
+      display: none;
+    }
+
+    .hud-header {
+      height: 30px;
+      padding: 0 8px 0 10px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: grab;
+      touch-action: none;
+    }
+
+    .hud-header:active {
+      cursor: grabbing;
+    }
+
+    .hud-status-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .level-meter {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      height: 12px;
+    }
+
+    .level-bar {
+      width: 2px;
+      height: 3px;
+      border-radius: 1px;
+      background: var(--muted-dim);
+      transition: height 60ms linear, background 100ms ease;
+    }
+
+    .hud-controls {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+    }
+
+    .hud-icon-btn {
+      width: 22px;
+      height: 22px;
+      border-radius: 4px;
+      color: var(--muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 100ms ease, color 100ms ease;
+    }
+
+    .hud-icon-btn:hover {
+      background: var(--surface-hover);
+      color: var(--fg);
+    }
+
+    .hud-icon-btn.active {
+      color: var(--fg);
+      background: var(--surface-hover);
+    }
+
+    .hud-icon-btn.rec-stop {
+      color: var(--rec);
+    }
+
+    .hud-icon-btn.rec-stop:hover {
+      background: var(--rec-soft);
+    }
+
+    .hud-body {
+      padding: 10px 14px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-height: 62px;
+      justify-content: center;
+    }
+
+    .caption-hud[data-size="sm"] .hud-line { font-size: 12.5px; }
+    .caption-hud[data-size="md"] .hud-line { font-size: 14px; }
+    .caption-hud[data-size="lg"] .hud-line { font-size: 16.5px; }
+
+    .hud-line {
+      line-height: 1.5;
+      color: var(--caption-final);
+      user-select: text;
+      transition: color 180ms ease;
+    }
+
+    .hud-line.prev {
+      color: var(--caption-final);
+      opacity: 0.72;
+    }
+
+    .hud-line.interim {
+      color: var(--muted);
+    }
+
+    .hud-line.unfinalized {
+      color: var(--caption-pending);
+    }
+
+    .hud-line.unfinalized .cursor-blink {
+      background: var(--caption-pending);
+    }
+
+    .segment-text.unfinalized .cursor-blink {
+      background: var(--caption-pending);
+    }
+
+    .cursor-blink {
+      display: inline-block;
+      width: 1.5px;
+      height: 1em;
+      background: var(--muted);
+      vertical-align: -0.15em;
+      margin-left: 3px;
+      animation: blink-caret 1s step-end infinite;
+    }
+
+    @keyframes blink-caret {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0; }
+    }
+
+    /* Export Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.56);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 70;
+    }
+
+    .modal-backdrop.open {
+      display: flex;
+    }
+
+    .modal-card {
+      width: min(560px, 100%);
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      box-shadow: var(--shadow-window);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .modal-header {
+      padding: 11px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .modal-tabs {
+      display: flex;
+      gap: 4px;
+      padding: 8px 16px 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .modal-tab {
+      padding: 6px 12px 8px;
+      font-size: 12px;
+      color: var(--muted);
+      border-bottom: 2px solid transparent;
+      margin-bottom: -1px;
+    }
+
+    .modal-tab.active {
+      color: var(--fg);
+      border-bottom-color: var(--fg);
+      font-weight: 500;
+    }
+
+    .modal-body {
+      padding: 14px 16px;
+    }
+
+    .export-preview {
+      width: 100%;
+      height: 240px;
+      background: var(--canvas);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.55;
+      color: var(--fg-secondary);
+      resize: none;
+    }
+
+    .export-preview:focus {
+      outline: none;
+      border-color: var(--border-strong);
+    }
+
+    .modal-footer {
+      padding: 10px 16px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .toast {
+      position: fixed;
+      top: 40px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-8px);
+      background: var(--surface-elevated);
+      border: 1px solid var(--border-strong);
+      color: var(--fg);
+      padding: 6px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+      box-shadow: var(--shadow-popover);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 140ms ease, transform 140ms ease;
+      z-index: 80;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    .app-tooltip {
+      position: fixed;
+      z-index: 100;
+      pointer-events: none;
+      background: var(--surface-elevated);
+      color: var(--fg);
+      border: 1px solid var(--border-strong);
+      border-radius: 5px;
+      padding: 4px 8px;
+      font-size: 11px;
+      line-height: 1.35;
+      white-space: nowrap;
+      box-shadow: var(--shadow-popover);
+      opacity: 0;
+      transform: translateY(2px);
+      transition: opacity 100ms ease, transform 100ms ease;
+    }
+
+    .app-tooltip.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    @media (max-width: 820px) {
+      .stage {
+        padding: 36px 8px 8px;
+      }
+      .app-window {
+        height: calc(100vh - 48px);
+      }
+      .sidebar {
+        width: 210px;
+      }
+      .workspace-header {
+        padding: 12px 14px;
+        flex-wrap: wrap;
+      }
+      .player-panel {
+        padding: 10px 14px;
+      }
+      .transcript-scroll {
+        padding: 12px 14px 120px;
+      }
+      .segment-row {
+        grid-template-columns: 58px 1fr auto;
+        gap: 8px;
+      }
+    }
+
+    @media (max-width: 620px) {
+      .window-body,
+      .settings-view {
+        flex-direction: column;
+      }
+      .sidebar,
+      .settings-nav {
+        width: 100%;
+        max-height: 210px;
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+      }
+      .settings-content {
+        padding: 16px;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- 1. Top System Menu Bar -->
+  <header class="menubar" role="banner">
+    <div class="menubar-app">
+      <svg width="18" height="18" viewBox="0 0 1024 1024" fill="none" aria-hidden="true">
+        <rect x="32" y="32" width="960" height="960" rx="216" fill="#111114" stroke="#2e2e34" stroke-width="24"/>
+        <circle cx="325" cy="512" r="56" fill="#E5484D"/>
+        <path d="M 443.90 404.94 A 160 160 0 0 1 443.90 619.06" stroke="#FAFAFA" stroke-width="58" stroke-linecap="round"/>
+        <path d="M 533.08 324.64 A 280 280 0 0 1 533.08 699.36" stroke="#E4E4E7" stroke-width="58" stroke-linecap="round" stroke-opacity="0.7"/>
+        <path d="M 622.26 244.35 A 400 400 0 0 1 622.26 779.65" stroke="#A1A1AA" stroke-width="58" stroke-linecap="round" stroke-opacity="0.4"/>
+      </svg>
+      <span>Echo</span>
+    </div>
+
+    <div class="menubar-right">
+      <button class="menubar-icon-btn active" id="topHudToggleBtn" type="button" data-tooltip="显示 / 隐藏悬浮字幕" aria-label="显示或隐藏悬浮字幕">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="4" width="20" height="16" rx="2"/>
+          <path d="M7 15h4M15 15h2M7 11h2M13 11h4"/>
+        </svg>
+      </button>
+
+      <button class="menubar-icon-btn" id="topThemeToggleBtn" type="button" data-tooltip="切换浅色 / 暗黑主题" aria-label="切换浅色或暗黑主题">
+        <svg id="themeIconSun" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="display:none;" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"/>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+        </svg>
+        <svg id="themeIconMoon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+        </svg>
+      </button>
+
+      <button class="tray-trigger" id="trayTriggerBtn" type="button" aria-expanded="false" aria-controls="trayPopover" data-tooltip="Echo 后台托盘菜单" aria-label="打开 Echo 后台托盘菜单">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="6" cy="12" r="2.2" fill="currentColor"/>
+          <path d="M11 8.5a5 5 0 0 1 0 7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          <path d="M15 5.5a9.5 9.5 0 0 1 0 13" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity="0.65"/>
+        </svg>
+        <span class="status-dot" id="trayStatusDot"></span>
+        <span class="tabular" id="trayTimerText" style="display:none; font-size:11px;">00:00</span>
+      </button>
+      <span class="menubar-clock tabular" id="menubarClock">16:34</span>
+    </div>
+  </header>
+
+  <!-- System Tray Popover -->
+  <div class="tray-popover" id="trayPopover" role="dialog" aria-label="Echo 系统托盘菜单">
+    <div class="tray-header">
+      <div class="tray-status-wrap">
+        <span class="status-dot" id="popoverStatusDot"></span>
+        <span id="popoverStatusLabel">待机</span>
+      </div>
+      <span class="tray-timer tabular" id="popoverTimer">00:00:00</span>
+    </div>
+
+    <button class="tray-action" id="trayToggleRecBtn" type="button">
+      <span class="tray-action-left">
+        <svg id="trayRecIconMic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="9" y="2" width="6" height="11" rx="3"/>
+          <path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/>
+        </svg>
+        <svg id="trayRecIconStop" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" style="display:none; color: var(--rec);" aria-hidden="true">
+          <rect x="6" y="6" width="12" height="12" rx="2"/>
+        </svg>
+        <span id="trayRecBtnLabel">录音</span>
+      </span>
+      <span class="tray-action-hint tabular">⌘⇧R</span>
+    </button>
+
+    <button class="tray-action" id="trayPauseRecBtn" type="button" disabled>
+      <span class="tray-action-left">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="6" y="4" width="4" height="16" rx="1"/>
+          <rect x="14" y="4" width="4" height="16" rx="1"/>
+        </svg>
+        <span id="trayPauseLabel">暂停</span>
+      </span>
+      <span class="tray-action-hint tabular">⌘⇧P</span>
+    </button>
+
+    <button class="tray-action" id="trayBookmarkBtn" type="button">
+      <span class="tray-action-left">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>
+        </svg>
+        <span>打书签</span>
+      </span>
+      <span class="tray-action-hint tabular">⌘⇧B</span>
+    </button>
+
+    <div class="tray-divider"></div>
+
+    <button class="tray-action" id="trayToggleHudBtn" type="button">
+      <span class="tray-action-left">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="4" width="20" height="16" rx="2"/>
+          <path d="M7 15h4M15 15h2M7 11h2M13 11h4"/>
+        </svg>
+        <span>悬浮字幕</span>
+      </span>
+      <span class="tray-action-hint" id="trayHudStateHint">开</span>
+    </button>
+
+    <button class="tray-action" id="trayToggleWindowBtn" type="button">
+      <span class="tray-action-left">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2"/>
+          <path d="M9 4v16"/>
+        </svg>
+        <span id="trayWindowLabel">主窗口</span>
+      </span>
+      <span class="tray-action-hint tabular">⌘1</span>
+    </button>
+
+    <button class="tray-action" id="trayThemeBtn" type="button">
+      <span class="tray-action-left">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/>
+          <path d="M12 3v18a9 9 0 0 0 0-18Z" fill="currentColor" stroke="none"/>
+        </svg>
+        <span>外观主题</span>
+      </span>
+      <span class="tray-action-hint" id="trayThemeHint">暗黑</span>
+    </button>
+
+    <button class="tray-action" id="traySettingsBtn" type="button">
+      <span class="tray-action-left">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+        </svg>
+        <span>设置</span>
+      </span>
+      <span class="tray-action-hint tabular">⌘,</span>
+    </button>
+  </div>
+
+  <!-- Stage & Main Window -->
+  <main class="stage">
+    <div class="stage-empty-state" id="stageEmptyState">
+      <svg width="42" height="42" viewBox="0 0 1024 1024" fill="none" aria-hidden="true">
+        <rect x="32" y="32" width="960" height="960" rx="216" fill="#111114" stroke="#27272A" stroke-width="18"/>
+        <circle cx="325" cy="512" r="52" fill="#E5484D"/>
+        <path d="M 443.90 404.94 A 160 160 0 0 1 443.90 619.06" stroke="#FAFAFA" stroke-width="52" stroke-linecap="round"/>
+        <path d="M 533.08 324.64 A 280 280 0 0 1 533.08 699.36" stroke="#E4E4E7" stroke-width="52" stroke-linecap="round" stroke-opacity="0.68"/>
+        <path d="M 622.26 244.35 A 400 400 0 0 1 622.26 779.65" stroke="#A1A1AA" stroke-width="52" stroke-linecap="round" stroke-opacity="0.36"/>
+      </svg>
+      <div class="stage-empty-title">Echo 正在后台运行</div>
+      <div class="stage-empty-desc">关闭主窗口不会中断录音与悬浮字幕。</div>
+      <button class="btn btn-primary" id="reopenWindowBtn" type="button">打开主窗口</button>
+    </div>
+
+    <!-- 2. History & Playback Window -->
+    <section class="app-window" id="mainWindow" aria-label="Echo 主窗口">
+      <div class="window-titlebar">
+        <div class="traffic-lights">
+          <button class="traffic-dot close" id="closeWindowBtn" type="button" data-tooltip="隐藏主窗口（后台继续运行）" aria-label="隐藏主窗口并保留后台运行"></button>
+          <button class="traffic-dot min" id="minWindowBtn" type="button" data-tooltip="隐藏主窗口" aria-label="隐藏主窗口"></button>
+          <button class="traffic-dot max" type="button" data-tooltip="最大化" aria-label="最大化"></button>
+        </div>
+
+        <div class="window-title-center">
+          <svg width="20" height="20" viewBox="0 0 1024 1024" fill="none" aria-hidden="true">
+            <rect x="32" y="32" width="960" height="960" rx="216" fill="#111114" stroke="#2e2e34" stroke-width="24"/>
+            <circle cx="325" cy="512" r="56" fill="#E5484D"/>
+            <path d="M 443.90 404.94 A 160 160 0 0 1 443.90 619.06" stroke="#FAFAFA" stroke-width="58" stroke-linecap="round"/>
+            <path d="M 533.08 324.64 A 280 280 0 0 1 533.08 699.36" stroke="#E4E4E7" stroke-width="58" stroke-linecap="round" stroke-opacity="0.7"/>
+            <path d="M 622.26 244.35 A 400 400 0 0 1 622.26 779.65" stroke="#A1A1AA" stroke-width="58" stroke-linecap="round" stroke-opacity="0.4"/>
+          </svg>
+          <span>Echo</span>
+        </div>
+
+        <div class="window-title-right">
+          <button class="icon-btn icon-btn-sm" id="openSettingsBtn" type="button" data-tooltip="设置 (⌘,)" aria-label="打开或关闭设置">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="window-body" id="workspaceView">
+        <!-- Left Sidebar -->
+        <aside class="sidebar" aria-label="录音会话列表">
+          <div class="sidebar-controls">
+            <div class="search-box">
+              <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"></circle>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+              </svg>
+              <input class="search-input" id="searchInput" type="text" placeholder="搜索..." aria-label="搜索字幕记录" />
+              <span class="search-kbd tabular" id="searchKbd">⌘K</span>
+              <button class="search-clear" id="searchClearBtn" type="button" aria-label="清空搜索">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+              </button>
+            </div>
+
+            <div class="record-control-row">
+              <button class="btn btn-primary" id="sidebarRecordBtn" type="button" style="flex: 1;">
+                <svg id="sidebarIconMic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="2" width="6" height="11" rx="3"/>
+                  <path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/>
+                </svg>
+                <svg id="sidebarIconStop" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" style="display:none;" aria-hidden="true">
+                  <rect x="4" y="4" width="16" height="16" rx="2"/>
+                </svg>
+                <span id="sidebarRecText">录音</span>
+              </button>
+
+              <button class="source-toggle-btn" id="sourceToggleBtn" type="button" data-tooltip="当前音源：麦克风（点击切换）" aria-label="切换音频输入源">
+                <svg id="sourceIconMic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="2" width="6" height="11" rx="3"/>
+                  <path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/>
+                </svg>
+                <svg id="sourceIconMixed" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="display:none;" aria-hidden="true">
+                  <rect x="2" y="3" width="20" height="14" rx="2"/>
+                  <path d="M8 21h8M12 17v4"/>
+                  <path d="M9 10v0M12 8v4M15 9v2"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="session-list-scroll" id="sessionList"></div>
+        </aside>
+
+        <!-- Right Workspace -->
+        <section class="workspace" aria-label="音频播放器与字幕详情">
+          <div class="workspace-header">
+            <div class="workspace-title-area">
+              <input class="session-title-input" id="sessionTitleInput" type="text" aria-label="会话标题" />
+              <div class="workspace-meta-row" id="sessionMetaRow"></div>
+            </div>
+            <div class="workspace-actions">
+              <button class="icon-btn bordered" id="bookmarkFilterBtn" type="button" data-tooltip="仅看书签" aria-label="仅看书签">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>
+                </svg>
+              </button>
+              <button class="icon-btn bordered" id="openExportBtn" type="button" data-tooltip="导出字幕" aria-label="导出字幕">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/>
+                  <polyline points="16 6 12 2 8 6"/>
+                  <line x1="12" y1="2" x2="12" y2="15"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <!-- Audio Waveform & Playback Controls -->
+          <div class="player-panel">
+            <div class="waveform-wrap" id="waveformWrap">
+              <canvas id="waveformCanvas"></canvas>
+              <span class="waveform-hover-time tabular" id="waveformHoverTime">00:00</span>
+            </div>
+
+            <div class="player-controls">
+              <div class="player-left">
+                <button class="play-btn" id="playPauseBtn" type="button" data-tooltip="播放 / 暂停 (Space)" aria-label="播放或暂停">
+                  <svg id="playIcon" width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                  <svg id="pauseIcon" width="13" height="13" viewBox="0 0 24 24" fill="currentColor" style="display:none;"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+                </button>
+                <button class="icon-btn" id="skipBackBtn" type="button" data-tooltip="后退 5 秒" aria-label="后退 5 秒">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+                    <path d="M3 3v5h5"/>
+                    <text x="12" y="15.5" text-anchor="middle" font-size="8.5" font-weight="600" fill="currentColor" stroke="none">5</text>
+                  </svg>
+                </button>
+                <button class="icon-btn" id="skipForwardBtn" type="button" data-tooltip="前进 5 秒" aria-label="前进 5 秒">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 12a9 9 0 1 1-3-6.7L21 8"/>
+                    <path d="M21 3v5h-5"/>
+                    <text x="12" y="15.5" text-anchor="middle" font-size="8.5" font-weight="600" fill="currentColor" stroke="none">5</text>
+                  </svg>
+                </button>
+                <button class="speed-btn tabular" id="speedBtn" type="button" data-tooltip="切换播放倍速">1.0x</button>
+              </div>
+
+              <div class="player-right">
+                <span class="time-readout tabular">
+                  <span id="currentTimeReadout">00:00:00</span>
+                  <span class="time-readout-muted"> / </span>
+                  <span class="time-readout-muted" id="totalTimeReadout">00:00:00</span>
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Transcript Stream -->
+          <div class="transcript-scroll" id="transcriptScroll">
+            <div class="transcript-column" id="transcriptColumn"></div>
+          </div>
+        </section>
+      </div>
+
+      <!-- In-Window Settings View -->
+      <div class="settings-view hidden" id="settingsView" aria-label="Echo 设置">
+        <aside class="settings-nav" aria-label="设置分类">
+          <div class="settings-nav-head">
+            <button class="icon-btn icon-btn-sm" id="settingsBackBtn" type="button" data-tooltip="返回历史回溯" aria-label="返回历史回溯">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="19" y1="12" x2="5" y2="12"/>
+                <polyline points="12 19 5 12 12 5"/>
+              </svg>
+            </button>
+            <span>设置</span>
+          </div>
+
+          <button class="settings-nav-item active" data-settings-tab="general" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
+              <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
+              <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
+              <line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
+            </svg>
+            <span>通用</span>
+          </button>
+
+          <button class="settings-nav-item" data-settings-tab="audio" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="2" width="6" height="11" rx="3"/>
+              <path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/>
+            </svg>
+            <span>音频</span>
+          </button>
+
+          <button class="settings-nav-item" data-settings-tab="asr" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 12h3l2-5 4 10 3-8 2 3h6"/>
+            </svg>
+            <span>转写</span>
+          </button>
+
+          <button class="settings-nav-item" data-settings-tab="storage" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <ellipse cx="12" cy="5" rx="9" ry="3"/>
+              <path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/>
+              <path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/>
+            </svg>
+            <span>存储与快捷键</span>
+          </button>
+        </aside>
+
+        <div class="settings-content">
+          <!-- General Pane -->
+          <div class="settings-pane active" data-settings-pane="general">
+            <div>
+              <div class="settings-section-title">外观与悬浮字幕</div>
+              <div class="settings-section">
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <span class="setting-label">外观主题</span>
+                    <span class="setting-desc">与顶部菜单栏主题开关实时同步</span>
+                  </div>
+                  <div class="segmented" role="group" aria-label="外观主题">
+                    <button class="seg-btn active" data-set-theme="dark" type="button">暗黑</button>
+                    <button class="seg-btn" data-set-theme="light" type="button">浅色</button>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <span class="setting-label">悬浮字幕字号</span>
+                    <span class="setting-desc">调整置顶字幕条内的文字大小</span>
+                  </div>
+                  <div class="segmented" role="group" aria-label="悬浮字幕字号">
+                    <button class="seg-btn" data-set-hud-size="sm" type="button">S</button>
+                    <button class="seg-btn active" data-set-hud-size="md" type="button">M</button>
+                    <button class="seg-btn" data-set-hud-size="lg" type="button">L</button>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <span class="setting-label">悬浮字幕背景</span>
+                    <span class="setting-desc">半透明毛玻璃或高对比度实色底</span>
+                  </div>
+                  <div class="segmented" role="group" aria-label="悬浮字幕背景">
+                    <button class="seg-btn active" data-set-hud-solid="false" type="button">半透明</button>
+                    <button class="seg-btn" data-set-hud-solid="true" type="button">实色</button>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <span class="setting-label">已结束字幕颜色</span>
+                    <span class="setting-desc">定稿锁定的文字颜色（isFinal = true）</span>
+                  </div>
+                  <div class="color-picker-group">
+                    <button class="color-swatch active" data-final-color="#ededed" style="background:#ededed;" type="button" data-tooltip="默认亮白" aria-label="默认亮白"></button>
+                    <button class="color-swatch" data-final-color="#f5f0e6" style="background:#f5f0e6;" type="button" data-tooltip="暖白" aria-label="暖白"></button>
+                    <button class="color-swatch" data-final-color="#4ade80" style="background:#4ade80;" type="button" data-tooltip="护眼绿" aria-label="护眼绿"></button>
+                    <button class="color-swatch" data-final-color="#facc15" style="background:#facc15;" type="button" data-tooltip="亮黄" aria-label="亮黄"></button>
+                    <button class="color-swatch" data-final-color="#111111" style="background:#111111;" type="button" data-tooltip="深黑" aria-label="深黑"></button>
+                    <input class="color-input-native" id="settingFinalColorPicker" type="color" value="#ededed" data-tooltip="自定义颜色" aria-label="自定义已结束字幕颜色" />
+                    <button class="icon-btn icon-btn-sm" id="resetFinalColorBtn" type="button" data-tooltip="恢复默认颜色" aria-label="恢复默认已结束字幕颜色">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+                        <path d="M3 3v5h5"/>
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <span class="setting-label">未结束字幕颜色</span>
+                    <span class="setting-desc">识别中可能被纠正的文字颜色（isFinal = false）</span>
+                  </div>
+                  <div class="color-picker-group">
+                    <button class="color-swatch active" data-pending-color="#60a5fa" style="background:#60a5fa;" type="button" data-tooltip="默认天蓝" aria-label="默认天蓝"></button>
+                    <button class="color-swatch" data-pending-color="#2dd4bf" style="background:#2dd4bf;" type="button" data-tooltip="青绿" aria-label="青绿"></button>
+                    <button class="color-swatch" data-pending-color="#f5a623" style="background:#f5a623;" type="button" data-tooltip="琥珀黄" aria-label="琥珀黄"></button>
+                    <button class="color-swatch" data-pending-color="#a78bfa" style="background:#a78bfa;" type="button" data-tooltip="淡紫" aria-label="淡紫"></button>
+                    <button class="color-swatch" data-pending-color="#888888" style="background:#888888;" type="button" data-tooltip="中性灰" aria-label="中性灰"></button>
+                    <input class="color-input-native" id="settingPendingColorPicker" type="color" value="#60a5fa" data-tooltip="自定义颜色" aria-label="自定义未结束字幕颜色" />
+                    <button class="icon-btn icon-btn-sm" id="resetPendingColorBtn" type="button" data-tooltip="恢复默认颜色" aria-label="恢复默认未结束字幕颜色">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+                        <path d="M3 3v5h5"/>
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="setting-row setting-row-col">
+                  <span class="setting-label">字幕效果预览</span>
+                  <div class="color-preview-box">
+                    <div class="color-preview-final">已结束：这段文字已定稿，点击即可从对应时间戳回放原声。</div>
+                    <div class="color-preview-pending">未结束：正在实时识别这一句，可能会随上下文自动纠正...</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <div class="settings-section-title">后台运行</div>
+              <div class="settings-section">
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <span class="setting-label">关闭窗口时保持后台常驻</span>
+                    <span class="setting-desc">隐藏主窗口后保留菜单栏托盘图标与录音会话</span>
+                  </div>
+                  <button class="toggle-switch" id="settingKeepBgToggle" type="button" role="switch" aria-checked="true" aria-label="关闭窗口保持后台常驻"></button>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <span class="setting-label">登录系统时自动启动</span>
+                    <span class="setting-desc">开机后自动进入后台托盘待机状态</span>
+                  </div>
+                  <button class="toggle-switch" id="settingAutoLaunchToggle" type="button" role="switch" aria-checked="false" aria-label="登录系统时自动启动"></button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Audio Pane -->
+          <div class="settings-pane" data-settings-pane="audio">
+            <div>
+              <div class="settings-section-title">采集设备与编码（cpal + symphonia）</div>
+              <div class="settings-section">
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <span class="setting-label">默认录音音源</span>
+                    <span class="setting-desc">与侧边栏音源切换图标保持一致</span>
+                  </div>
+                  <div class="segmented" role="group" aria-label="默认录音音源">
+                    <button class="seg-btn active" data-set-source="mic" type="button">麦克风</button>
+                    <button class="seg-btn" data-set-source="mixed" type="button">系统 + 麦克风</button>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <span class="setting-label">麦克风输入设备</span>
+                    <span class="setting-desc">通过 CoreAudio / PipeWire 枚举可用设备</span>
+                  </div>
+                  <select class="setting-select" id="settingMicDevice" aria-label="麦克风输入设备">
+                    <option value="macbook">MacBook Pro Microphone</option>
+                    <option value="shure">Shure MV7 USB</option>
+                    <option value="pipewire">PipeWire Default Input</option>
+                  </select>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <span class="setting-label">系统音频内录权限</span>
+                    <span class="setting-desc">macOS ScreenCaptureKit / Linux PipeWire Monitor</span>
+                  </div>
+                  <span class="status-pill-ok"><span class="dot-ok"></span>已就绪</span>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <span class="setting-label">单会话音频文件格式</span>
+                    <span class="setting-desc">纯 Rust 写入，支持 symphonia 毫秒级定位回放</span>
+                  </div>
+                  <div class="segmented" role="group" aria-label="单会话音频文件格式">
+                    <button class="seg-btn active" data-set-codec="FLAC 16kHz" type="button">FLAC</button>
+                    <button class="seg-btn" data-set-codec="OGG Vorbis" type="button">OGG</button>
+                    <button class="seg-btn" data-set-codec="WAV 16kHz" type="button">WAV</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- ASR Pane -->
+          <div class="settings-pane" data-settings-pane="asr">
+            <div>
+              <div class="settings-section-title">语音转写引擎</div>
+              <div class="settings-section">
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <span class="setting-label">识别引擎模式</span>
+                    <span class="setting-desc">本地离线或云端流式 WebSocket</span>
+                  </div>
+                  <div class="segmented" role="group" aria-label="识别引擎模式">
+                    <button class="seg-btn active" data-set-asr-mode="local" type="button">本地离线</button>
+                    <button class="seg-btn" data-set-asr-mode="cloud" type="button">云端流式</button>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <span class="setting-label">VAD 断句静音阈值</span>
+                    <span class="setting-desc">持续静音超过该时长后定稿并写入 SQLite</span>
+                  </div>
+                  <div class="range-wrap">
+                    <input class="range-slider" id="settingVadRange" type="range" min="400" max="1500" step="100" value="800" aria-label="VAD 断句静音阈值" />
+                    <span class="tabular" id="settingVadValue" style="font-size: 12px; width: 52px; text-align: right;">800 ms</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div id="asrLocalPanel">
+              <div class="settings-section-title">本地模型（sherpa-onnx）</div>
+              <div class="settings-section">
+                <div class="setting-row setting-row-col">
+                  <div class="model-card active" id="modelCardSenseVoice">
+                    <div class="model-meta">
+                      <span class="model-name">SenseVoice Small</span>
+                      <span class="model-sub">中英混合低延迟识别 / 228 MB</span>
+                    </div>
+                    <button class="btn btn-sm" id="btnUseSenseVoice" type="button">使用中</button>
+                  </div>
+
+                  <div class="model-card" id="modelCardParaformer">
+                    <div class="model-meta">
+                      <span class="model-name">Paraformer Streaming</span>
+                      <span class="model-sub">中文流式连续转写 / 195 MB</span>
+                    </div>
+                    <button class="btn btn-sm" id="btnUseParaformer" type="button">下载并启用</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div id="asrCloudPanel" style="display:none;">
+              <div class="settings-section-title">云端流式 WebSocket</div>
+              <div class="settings-section">
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <span class="setting-label">服务商</span>
+                    <span class="setting-desc">支持流式 Interim 与 Final 双态返回</span>
+                  </div>
+                  <select class="setting-select" id="settingCloudProvider" aria-label="云端服务商">
+                    <option value="FunASR WS">阿里云百炼 FunASR</option>
+                    <option value="Deepgram WS">Deepgram Nova-2</option>
+                  </select>
+                </div>
+
+                <div class="setting-row setting-row-col">
+                  <span class="setting-label">WebSocket Endpoint</span>
+                  <input class="setting-input tabular" id="settingCloudEndpoint" type="text" value="wss://dashscope.aliyuncs.com/api-ws/v1/inference" aria-label="WebSocket 地址" />
+                </div>
+
+                <div class="setting-row setting-row-col">
+                  <span class="setting-label">API Key</span>
+                  <div class="input-with-action">
+                    <input class="setting-input tabular" id="settingCloudKey" type="password" value="sk-echo-demo-key-9f2a" aria-label="API Key" />
+                    <button class="icon-btn bordered" id="toggleApiKeyBtn" type="button" data-tooltip="显示 / 隐藏密钥" aria-label="显示或隐藏密钥">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
+                        <circle cx="12" cy="12" r="3"/>
+                      </svg>
+                    </button>
+                    <button class="btn btn-sm" id="testCloudBtn" type="button">测试连接</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Storage & Shortcuts Pane -->
+          <div class="settings-pane" data-settings-pane="storage">
+            <div>
+              <div class="settings-section-title">本地存储（SQLite WAL + FTS5）</div>
+              <div class="settings-section">
+                <div class="setting-row setting-row-col">
+                  <div class="setting-info">
+                    <span class="setting-label">数据与音频目录</span>
+                    <span class="setting-desc">所有单会话音频与 SQLite 索引仅保存在本地</span>
+                  </div>
+                  <div class="input-with-action">
+                    <input class="setting-input tabular" id="settingDataDir" type="text" readonly value="~/Library/Application Support/Echo" aria-label="本地数据目录" />
+                    <button class="icon-btn bordered" id="copyDataDirBtn" type="button" data-tooltip="复制路径" aria-label="复制路径">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="9" y="9" width="13" height="13" rx="2"/>
+                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="setting-row setting-row-col">
+                  <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <span class="setting-label">空间占用概览</span>
+                    <span class="tabular" style="font-size:11.5px; color:var(--muted);">音频 142 MB / 数据库 4.2 MB</span>
+                  </div>
+                  <div class="storage-bar" aria-hidden="true">
+                    <div class="storage-seg-audio"></div>
+                    <div class="storage-seg-db"></div>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <span class="setting-label">FTS5 全文检索索引</span>
+                    <span class="setting-desc">支持中文与英文子串秒级匹配</span>
+                  </div>
+                  <button class="btn btn-sm" id="rebuildFtsBtn" type="button">重建索引</button>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <div class="settings-section-title">快捷键</div>
+              <div class="settings-section">
+                <div class="setting-row">
+                  <span class="setting-label">全文搜索字幕</span>
+                  <span class="shortcut-kbd tabular">⌘K</span>
+                </div>
+                <div class="setting-row">
+                  <span class="setting-label">开始 / 停止录音</span>
+                  <span class="shortcut-kbd tabular">⌘⇧R</span>
+                </div>
+                <div class="setting-row">
+                  <span class="setting-label">暂停 / 继续录音</span>
+                  <span class="shortcut-kbd tabular">⌘⇧P</span>
+                </div>
+                <div class="setting-row">
+                  <span class="setting-label">为最新字幕打书签</span>
+                  <span class="shortcut-kbd tabular">⌘⇧B</span>
+                </div>
+                <div class="setting-row">
+                  <span class="setting-label">播放 / 暂停当前回放</span>
+                  <span class="shortcut-kbd tabular">Space</span>
+                </div>
+                <div class="setting-row">
+                  <span class="setting-label">打开设置</span>
+                  <span class="shortcut-kbd tabular">⌘,</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 3. Floating Live Caption HUD -->
+  <aside class="caption-hud" id="captionHud" data-size="md" aria-label="置顶悬浮实时字幕条">
+    <div class="hud-header" id="hudDragHandle">
+      <div class="hud-status-left">
+        <span class="status-dot" id="hudStatusDot"></span>
+        <div class="level-meter" id="levelMeter" aria-hidden="true"></div>
+        <span class="tabular" id="hudTimerText" style="display:none;">00:00</span>
+      </div>
+
+      <div class="hud-controls">
+        <button class="hud-icon-btn" id="hudSizeBtn" type="button" data-tooltip="切换字幕字号 (M)" aria-label="切换字幕字号">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 7V4h16v3M9 20h6M12 4v16"/>
+          </svg>
+        </button>
+
+        <button class="hud-icon-btn" id="hudOpacityBtn" type="button" data-tooltip="切换透明 / 实色背景" aria-label="切换背景透明度">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <circle cx="12" cy="12" r="8"/>
+            <path d="M12 4v16a8 8 0 0 0 0-16Z" fill="currentColor" stroke="none"/>
+          </svg>
+        </button>
+
+        <button class="hud-icon-btn" id="hudBookmarkBtn" type="button" data-tooltip="给当前句打书签" aria-label="打书签">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>
+          </svg>
+        </button>
+
+        <button class="hud-icon-btn" id="hudPauseBtn" type="button" style="display:none;" data-tooltip="暂停录音" aria-label="暂停或继续录音">
+          <svg id="hudPauseIcon" width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <rect x="6" y="4" width="4" height="16" rx="1"/>
+            <rect x="14" y="4" width="4" height="16" rx="1"/>
+          </svg>
+          <svg id="hudResumeIcon" width="13" height="13" viewBox="0 0 24 24" fill="currentColor" style="display:none;" aria-hidden="true">
+            <polygon points="6 4 20 12 6 20 6 4"/>
+          </svg>
+        </button>
+
+        <button class="hud-icon-btn rec-stop" id="hudStopBtn" type="button" style="display:none;" data-tooltip="停止录音" aria-label="停止录音">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <rect x="5" y="5" width="14" height="14" rx="2"/>
+          </svg>
+        </button>
+
+        <button class="hud-icon-btn" id="hudHideBtn" type="button" data-tooltip="隐藏悬浮字幕" aria-label="隐藏悬浮字幕">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="hud-body" id="hudBody">
+      <div class="hud-line prev" id="hudPrevLine">点击「录音」后，这里会实时显示语音转写字幕。</div>
+      <div class="hud-line interim" id="hudCurrentLine"><span id="hudCurrentText">当前处于待机状态，点击历史字幕可直接定位回放。</span><span class="cursor-blink" id="hudCursor" style="display:none;"></span></div>
+    </div>
+  </aside>
+
+  <!-- Export Modal -->
+  <div class="modal-backdrop" id="exportModal" role="dialog" aria-modal="true" aria-labelledby="exportModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <span id="exportModalTitle">导出字幕</span>
+        <button class="icon-btn icon-btn-sm" id="closeExportBtn" type="button" data-tooltip="关闭" aria-label="关闭导出窗口">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <div class="modal-tabs" role="tablist">
+        <button class="modal-tab active" data-format="md" type="button" role="tab">MD</button>
+        <button class="modal-tab" data-format="srt" type="button" role="tab">SRT</button>
+        <button class="modal-tab" data-format="txt" type="button" role="tab">TXT</button>
+      </div>
+
+      <div class="modal-body">
+        <textarea class="export-preview" id="exportPreview" readonly></textarea>
+      </div>
+
+      <div class="modal-footer">
+        <span class="tabular" style="font-size: 11px; color: var(--muted);" id="exportStats"></span>
+        <div style="display: flex; gap: 8px;">
+          <button class="btn btn-sm" id="copyExportBtn" type="button">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="13" height="13" rx="2"/>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+            </svg>
+            <span>复制</span>
+          </button>
+          <button class="btn btn-primary btn-sm" id="downloadExportBtn" type="button">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            <span>下载</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <div class="app-tooltip" id="appTooltip" role="tooltip"></div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const initialSessions = [
+        {
+          id: "sess_echo_arch",
+          title: "Echo 音频引擎与 Symphonia 回放评审",
+          dateGroup: "今天",
+          dateLabel: "今天 14:20",
+          sourceType: "mixed",
+          codec: "FLAC 16kHz",
+          asrProvider: "sherpa-onnx",
+          durationMs: 428000,
+          segments: [
+            { id: 101, startMs: 4000, endMs: 18500, text: "这次我们把采集和解码统一定下来，采集与输出直接走 cpal，兼容 macOS CoreAudio 和 Linux PipeWire。", bookmarked: false, isFinal: true },
+            { id: 102, startMs: 19200, endMs: 36000, text: "回放这边用 symphonia 做解封装和毫秒级 seek，这样用户点到哪一句字幕，播放器就能直接从那一毫秒起播。", bookmarked: true, isFinal: true },
+            { id: 103, startMs: 37500, endMs: 58000, text: "需要留意的是 symphonia 默认不带纯 Rust Opus 解码器，如果首版想零 C 依赖，分片或者单文件优先用 FLAC 或 Ogg Vorbis。", bookmarked: true, isFinal: true },
+            { id: 104, startMs: 62000, endMs: 91000, text: "单会话写一个音频文件确实最清爽，数据库里只存 sessions.audio_path 和每句字幕的 start_ms，不用维护复杂的跨片衔接。", bookmarked: false, isFinal: true },
+            { id: 105, startMs: 94000, endMs: 128000, text: "不过录音过程中要每隔几秒 flush 一次文件流，如果中途异常退出，下次启动扫描状态为 recording 的记录并补齐文件头。", bookmarked: false, isFinal: true },
+            { id: 106, startMs: 132000, endMs: 168000, text: "检索方面用 SQLite WAL 模式加 FTS5 trigram 分词器，中英文混合子串检索基本在几毫秒内返回，完全不用担心并发读写锁死。", bookmarked: true, isFinal: true },
+            { id: 107, startMs: 174000, endMs: 215000, text: "悬浮字幕条通过 NSH 的 panel 窗口和 floating 层级实现，未结束的识别结果用蓝色显示并允许纠正，定稿后再转为标准白色。", bookmarked: false, isFinal: true },
+            { id: 108, startMs: 222000, endMs: 268000, text: "等 M1 跑通单文件录音与 symphonia 定位播放，下一步就可以接 sherpa-onnx 的 SenseVoice 流式模型做本地离线转写。", bookmarked: false, isFinal: true },
+            { id: 109, startMs: 274000, endMs: 332000, text: "Linux 下的系统内录比 macOS 简单一些，cpal 直接枚举 PipeWire 的 monitor 输入源就能把浏览器和会议里的声音一起收进来。", bookmarked: false, isFinal: true },
+            { id: 110, startMs: 340000, endMs: 416000, text: "下周开始搭 M0 骨架，先核实 shadcn-nsh 和当前本地 NSH CLI 的兼容性，把托盘常驻和三界面联动跑起来。", bookmarked: false, isFinal: true }
+          ]
+        },
+        {
+          id: "sess_nsh_gtk",
+          title: "NSH 桌面端 GTK 4 与 AppKit 适配对齐",
+          dateGroup: "今天",
+          dateLabel: "今天 10:05",
+          sourceType: "mic",
+          codec: "FLAC 16kHz",
+          asrProvider: "sherpa-onnx",
+          durationMs: 312000,
+          segments: [
+            { id: 201, startMs: 6000, endMs: 29000, text: "今天主要核对 macOS AppKit 和 Linux GTK 4 在悬浮窗层级上的行为差异，特别是 Wayland 下置顶面板的权限边界。", bookmarked: false, isFinal: true },
+            { id: 202, startMs: 32000, endMs: 74000, text: "托盘关闭主窗口后不能退出进程，macOS 上配合 LSUIElement 或者拦截 windowShouldClose 隐藏窗口，Linux 下保持后台事件循环。", bookmarked: true, isFinal: true },
+            { id: 203, startMs: 78000, endMs: 138000, text: "TSX 层的 Signals 只负责维护当前播放进度和字幕流，真正的音频线程和 SQLite 写入全部放在 Rust nshm 模块里避免阻塞 QuickJS。", bookmarked: false, isFinal: true },
+            { id: 204, startMs: 145000, endMs: 218000, text: "视觉风格延续极简黑白灰和 1px 细边框，时间戳统一用等宽字体和 tabular-nums，保证播放滚动时数字不会左右抖动。", bookmarked: false, isFinal: true },
+            { id: 205, startMs: 226000, endMs: 302000, text: "测试确认完 nsh.json 的 capabilities.windows 配置后，就把快捷键和托盘菜单项接上去。", bookmarked: false, isFinal: true }
+          ]
+        },
+        {
+          id: "sess_local_first",
+          title: "Local-First 桌面工具技术播客摘录",
+          dateGroup: "昨天",
+          dateLabel: "昨天 21:15",
+          sourceType: "mixed",
+          codec: "OGG Vorbis",
+          asrProvider: "FunASR WS",
+          durationMs: 540000,
+          segments: [
+            { id: 301, startMs: 8000, endMs: 42000, text: "Many desktop utilities fail because they start with cloud sync before solving local latency and storage reliability.", bookmarked: false, isFinal: true },
+            { id: 302, startMs: 46000, endMs: 96000, text: "把录音和字幕都留在本地磁盘有一个隐性好处：你不需要考虑敏感会议内容上传合规，而且搜索速度永远取决于本机 SSD。", bookmarked: true, isFinal: true },
+            { id: 303, startMs: 102000, endMs: 175000, text: "如果以后确实要做统计分析或者导出报告，DuckDB 可以直接读取现成的 SQLite 数据库文件，不需要为了分析场景牺牲日常写入性能。", bookmarked: false, isFinal: true },
+            { id: 304, startMs: 184000, endMs: 264000, text: "The best ambient recorder is the one you forget is running until you need to recall a specific sentence from three hours ago.", bookmarked: true, isFinal: true }
+          ]
+        },
+        {
+          id: "sess_standup",
+          title: "周三产品需求同步与交互细节确认",
+          dateGroup: "更早",
+          dateLabel: "12月8日 16:00",
+          sourceType: "mic",
+          codec: "FLAC 16kHz",
+          asrProvider: "sherpa-onnx",
+          durationMs: 245000,
+          segments: [
+            { id: 401, startMs: 5000, endMs: 45000, text: "历史工作区不要堆太多装饰卡片，左侧留给会话检索，右侧上方放波形时间轴，下方直接给到可点击的字幕阅读流。", bookmarked: false, isFinal: true },
+            { id: 402, startMs: 49000, endMs: 112000, text: "导出格式首版支持 Markdown、SRT 和 TXT 就够用了，Markdown 里把带书签的句子自动加上标记方便整理。", bookmarked: true, isFinal: true },
+            { id: 403, startMs: 118000, endMs: 230000, text: "快捷键先定三个高频操作：Command K 搜索、空格控制回放暂停、Command Shift B 给当前正在说的一句打书签。", bookmarked: false, isFinal: true }
+          ]
+        }
+      ];
+
+      const liveScriptLines = [
+        {
+          draft: "现在开始入字，音频流通过西帕尔实时采集",
+          final: "现在开始录制，音频流正通过 cpal 以 16kHz 单声道实时送入转写管线。"
+        },
+        {
+          draft: "未结束的句子会用蓝色显示，方便区分可能被就正的内容",
+          final: "未结束的句子会用蓝色显示，方便区分可能被纠正的内容，断句结束后转为正常白色。"
+        },
+        {
+          draft: "每一句定稿后的字幕都会写入本地数据库和全文索引",
+          final: "每一句定稿后的字幕都会自动写入本地 SQLite，并同步更新 FTS5 检索索引。"
+        },
+        {
+          draft: "停止录音后点击历史字幕就能直接回放原声",
+          final: "停止录音后，回到历史工作区点击任意字幕就能直接用 symphonia 定位回放原声。"
+        }
+      ];
+
+      const state = {
+        sessions: initialSessions,
+        activeSessionId: initialSessions[0].id,
+        inputSource: "mic",
+        audioCodec: "FLAC 16kHz",
+        asrMode: "local",
+        localModel: "sensevoice",
+        paraformerDownloaded: false,
+        vadSilenceMs: 800,
+        keepInBackground: true,
+        autoLaunch: false,
+        settingsOpen: false,
+        settingsTab: "general",
+        searchQuery: "",
+        onlyBookmarked: false,
+        theme: "dark",
+        finalCaptionColor: null,
+        pendingCaptionColor: null,
+        windowVisible: true,
+        hudVisible: true,
+        hudSolid: false,
+        hudSize: "md",
+        trayOpen: false,
+        exportOpen: false,
+        exportFormat: "md",
+
+        isPlaying: false,
+        playbackSessionId: initialSessions[0].id,
+        currentMs: 19200,
+        playbackRate: 1.0,
+        hoverRatio: null,
+        draggingWave: false,
+
+        recState: "idle",
+        recSessionId: null,
+        recElapsedMs: 0,
+        liveLineIndex: 0,
+        liveCharIndex: 0,
+        interimText: "",
+        interimIsFinal: false,
+        nextSegId: 900
+      };
+
+      const waveformCache = new Map();
+      function getWaveform(session) {
+        const key = session.id + ":" + session.segments.length;
+        if (waveformCache.has(key)) return waveformCache.get(key);
+        let seed = 0;
+        for (let i = 0; i < session.id.length; i++) {
+          seed = (seed * 31 + session.id.charCodeAt(i)) >>> 0;
+        }
+        const count = 136;
+        const bars = new Array(count);
+        const dur = Math.max(session.durationMs, 10000);
+        for (let i = 0; i < count; i++) {
+          seed = (seed * 1664525 + 1013904223) >>> 0;
+          const rnd = (seed & 0xffff) / 0xffff;
+          const tMs = (i / count) * dur;
+          const hasSpeech = session.segments.some((s) => tMs >= s.startMs && tMs <= s.endMs);
+          const base = hasSpeech ? 0.28 + rnd * 0.68 : 0.08 + rnd * 0.16;
+          bars[i] = Math.min(0.96, base);
+        }
+        waveformCache.set(key, bars);
+        return bars;
+      }
+
+      function formatTime(ms, includeHours = true) {
+        const totalSec = Math.max(0, Math.floor(ms / 1000));
+        const h = Math.floor(totalSec / 3600);
+        const m = Math.floor((totalSec % 3600) / 60);
+        const s = totalSec % 60;
+        const mm = String(m).padStart(2, "0");
+        const ss = String(s).padStart(2, "0");
+        if (!includeHours && h === 0) return `${mm}:${ss}`;
+        return `${String(h).padStart(2, "0")}:${mm}:${ss}`;
+      }
+
+      function formatSrtTime(ms) {
+        const safe = Math.max(0, Math.floor(ms));
+        const h = Math.floor(safe / 3600000);
+        const m = Math.floor((safe % 3600000) / 60000);
+        const s = Math.floor((safe % 60000) / 1000);
+        const milli = safe % 1000;
+        return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")},${String(milli).padStart(3, "0")}`;
+      }
+
+      function escapeHtml(str) {
+        return str
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function highlightText(text, query) {
+        const safe = escapeHtml(text);
+        const q = query.trim();
+        if (!q) return safe;
+        const idx = text.toLowerCase().indexOf(q.toLowerCase());
+        if (idx === -1) return safe;
+        const before = escapeHtml(text.slice(0, idx));
+        const match = escapeHtml(text.slice(idx, idx + q.length));
+        const after = escapeHtml(text.slice(idx + q.length));
+        return `${before}<mark>${match}</mark>${after}`;
+      }
+
+      function getActiveSession() {
+        return state.sessions.find((s) => s.id === state.activeSessionId) || state.sessions[0];
+      }
+
+      const els = {
+        trayTriggerBtn: document.getElementById("trayTriggerBtn"),
+        trayPopover: document.getElementById("trayPopover"),
+        trayStatusDot: document.getElementById("trayStatusDot"),
+        trayTimerText: document.getElementById("trayTimerText"),
+        popoverStatusDot: document.getElementById("popoverStatusDot"),
+        popoverStatusLabel: document.getElementById("popoverStatusLabel"),
+        popoverTimer: document.getElementById("popoverTimer"),
+        trayToggleRecBtn: document.getElementById("trayToggleRecBtn"),
+        trayRecIconMic: document.getElementById("trayRecIconMic"),
+        trayRecIconStop: document.getElementById("trayRecIconStop"),
+        trayRecBtnLabel: document.getElementById("trayRecBtnLabel"),
+        trayPauseRecBtn: document.getElementById("trayPauseRecBtn"),
+        trayPauseLabel: document.getElementById("trayPauseLabel"),
+        trayBookmarkBtn: document.getElementById("trayBookmarkBtn"),
+        trayToggleHudBtn: document.getElementById("trayToggleHudBtn"),
+        trayHudStateHint: document.getElementById("trayHudStateHint"),
+        trayToggleWindowBtn: document.getElementById("trayToggleWindowBtn"),
+        trayWindowLabel: document.getElementById("trayWindowLabel"),
+        trayThemeBtn: document.getElementById("trayThemeBtn"),
+        trayThemeHint: document.getElementById("trayThemeHint"),
+        traySettingsBtn: document.getElementById("traySettingsBtn"),
+
+        topHudToggleBtn: document.getElementById("topHudToggleBtn"),
+        topThemeToggleBtn: document.getElementById("topThemeToggleBtn"),
+        themeIconSun: document.getElementById("themeIconSun"),
+        themeIconMoon: document.getElementById("themeIconMoon"),
+        menubarClock: document.getElementById("menubarClock"),
+
+        mainWindow: document.getElementById("mainWindow"),
+        workspaceView: document.getElementById("workspaceView"),
+        settingsView: document.getElementById("settingsView"),
+        openSettingsBtn: document.getElementById("openSettingsBtn"),
+        settingsBackBtn: document.getElementById("settingsBackBtn"),
+        stageEmptyState: document.getElementById("stageEmptyState"),
+        closeWindowBtn: document.getElementById("closeWindowBtn"),
+        minWindowBtn: document.getElementById("minWindowBtn"),
+        reopenWindowBtn: document.getElementById("reopenWindowBtn"),
+
+        searchInput: document.getElementById("searchInput"),
+        searchKbd: document.getElementById("searchKbd"),
+        searchClearBtn: document.getElementById("searchClearBtn"),
+        sidebarRecordBtn: document.getElementById("sidebarRecordBtn"),
+        sidebarIconMic: document.getElementById("sidebarIconMic"),
+        sidebarIconStop: document.getElementById("sidebarIconStop"),
+        sidebarRecText: document.getElementById("sidebarRecText"),
+        sourceToggleBtn: document.getElementById("sourceToggleBtn"),
+        sourceIconMic: document.getElementById("sourceIconMic"),
+        sourceIconMixed: document.getElementById("sourceIconMixed"),
+        sessionList: document.getElementById("sessionList"),
+
+        sessionTitleInput: document.getElementById("sessionTitleInput"),
+        sessionMetaRow: document.getElementById("sessionMetaRow"),
+        bookmarkFilterBtn: document.getElementById("bookmarkFilterBtn"),
+        openExportBtn: document.getElementById("openExportBtn"),
+
+        waveformWrap: document.getElementById("waveformWrap"),
+        waveformCanvas: document.getElementById("waveformCanvas"),
+        waveformHoverTime: document.getElementById("waveformHoverTime"),
+        playPauseBtn: document.getElementById("playPauseBtn"),
+        playIcon: document.getElementById("playIcon"),
+        pauseIcon: document.getElementById("pauseIcon"),
+        skipBackBtn: document.getElementById("skipBackBtn"),
+        skipForwardBtn: document.getElementById("skipForwardBtn"),
+        speedBtn: document.getElementById("speedBtn"),
+        currentTimeReadout: document.getElementById("currentTimeReadout"),
+        totalTimeReadout: document.getElementById("totalTimeReadout"),
+
+        transcriptScroll: document.getElementById("transcriptScroll"),
+        transcriptColumn: document.getElementById("transcriptColumn"),
+
+        captionHud: document.getElementById("captionHud"),
+        hudDragHandle: document.getElementById("hudDragHandle"),
+        hudStatusDot: document.getElementById("hudStatusDot"),
+        hudTimerText: document.getElementById("hudTimerText"),
+        levelMeter: document.getElementById("levelMeter"),
+        hudSizeBtn: document.getElementById("hudSizeBtn"),
+        hudOpacityBtn: document.getElementById("hudOpacityBtn"),
+        hudBookmarkBtn: document.getElementById("hudBookmarkBtn"),
+        hudPauseBtn: document.getElementById("hudPauseBtn"),
+        hudPauseIcon: document.getElementById("hudPauseIcon"),
+        hudResumeIcon: document.getElementById("hudResumeIcon"),
+        hudStopBtn: document.getElementById("hudStopBtn"),
+        hudHideBtn: document.getElementById("hudHideBtn"),
+        hudPrevLine: document.getElementById("hudPrevLine"),
+        hudCurrentLine: document.getElementById("hudCurrentLine"),
+        hudCurrentText: document.getElementById("hudCurrentText"),
+        hudCursor: document.getElementById("hudCursor"),
+
+        exportModal: document.getElementById("exportModal"),
+        closeExportBtn: document.getElementById("closeExportBtn"),
+        exportPreview: document.getElementById("exportPreview"),
+        exportStats: document.getElementById("exportStats"),
+        copyExportBtn: document.getElementById("copyExportBtn"),
+        downloadExportBtn: document.getElementById("downloadExportBtn"),
+        toast: document.getElementById("toast")
+      };
+
+      const levelBars = [];
+      for (let i = 0; i < 12; i++) {
+        const bar = document.createElement("span");
+        bar.className = "level-bar";
+        els.levelMeter.appendChild(bar);
+        levelBars.push(bar);
+      }
+
+      let toastTimer = null;
+      function showToast(msg) {
+        els.toast.textContent = msg;
+        els.toast.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+          els.toast.classList.remove("show");
+        }, 2000);
+      }
+
+      function renderSessionList() {
+        const q = state.searchQuery.trim().toLowerCase();
+        const groups = ["今天", "昨天", "更早"];
+        let html = "";
+        let totalMatchedSegments = 0;
+
+        const filtered = state.sessions.filter((s) => {
+          if (!q) return true;
+          if (s.title.toLowerCase().includes(q)) return true;
+          return s.segments.some((seg) => seg.text.toLowerCase().includes(q));
+        });
+
+        if (q) {
+          filtered.forEach((s) => {
+            totalMatchedSegments += s.segments.filter((seg) => seg.text.toLowerCase().includes(q)).length;
+          });
+          html += `<div class="search-summary tabular">${filtered.length} 会话 / ${totalMatchedSegments} 句</div>`;
+        }
+
+        if (filtered.length === 0) {
+          html += `<div style="padding: 20px 10px; font-size: 12px; color: var(--muted);">无匹配「${escapeHtml(state.searchQuery)}」</div>`;
+          els.sessionList.innerHTML = html;
+          return;
+        }
+
+        groups.forEach((group) => {
+          const items = filtered.filter((s) => s.dateGroup === group);
+          if (items.length === 0) return;
+          html += `<div class="session-group-label">${group}</div>`;
+          items.forEach((s) => {
+            const isActive = s.id === state.activeSessionId;
+            const isRec = state.recState !== "idle" && state.recSessionId === s.id;
+            const matchedSeg = q ? s.segments.find((seg) => seg.text.toLowerCase().includes(q)) : null;
+            const dotColor = isRec ? (state.recState === "recording" ? "var(--rec)" : "var(--bookmark)") : "";
+            html += `
+              <button class="session-item ${isActive ? "active" : ""}" data-session-id="${s.id}" type="button">
+                <div class="session-item-top">
+                  <span class="session-item-title">${highlightText(s.title, state.searchQuery)}</span>
+                  ${isRec ? `<span class="status-dot ${state.recState}" style="background:${dotColor};"></span>` : ""}
+                </div>
+                <div class="session-item-meta">
+                  <span>${s.dateLabel}</span>
+                  <span class="tabular">${formatTime(s.durationMs, false)}</span>
+                </div>
+                ${matchedSeg ? `<div class="session-item-snippet">${highlightText(matchedSeg.text, state.searchQuery)}</div>` : ""}
+              </button>
+            `;
+          });
+        });
+
+        els.sessionList.innerHTML = html;
+        els.sessionList.querySelectorAll(".session-item").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            selectSession(btn.getAttribute("data-session-id"));
+          });
+        });
+      }
+
+      function selectSession(sessionId) {
+        if (!sessionId) return;
+        state.activeSessionId = sessionId;
+        state.isPlaying = false;
+        state.playbackSessionId = sessionId;
+        const session = getActiveSession();
+        state.currentMs = session.segments.length > 0 ? session.segments[0].startMs : 0;
+        renderAll();
+      }
+
+      function renderWorkspaceHeader() {
+        const s = getActiveSession();
+        els.sessionTitleInput.value = s.title;
+
+        const isMixed = s.sourceType === "mixed";
+        const bookmarkedCount = s.segments.filter((seg) => seg.bookmarked).length;
+        const isRec = state.recState !== "idle" && state.recSessionId === s.id;
+
+        const sourceIconSvg = isMixed
+          ? `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>`
+          : `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5"/></svg>`;
+
+        const sourceTitle = isMixed ? "系统音频 + 麦克风" : "麦克风";
+        const bookmarkSvg = `<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>`;
+
+        els.sessionMetaRow.innerHTML = `
+          <span>${s.dateLabel}</span>
+          <span class="meta-icon-pair" data-tooltip="音源：${sourceTitle} (${s.codec} / ${s.asrProvider})">${sourceIconSvg}</span>
+          ${bookmarkedCount > 0 ? `<span class="meta-icon-pair tabular" style="color: var(--bookmark);" data-tooltip="${bookmarkedCount} 条书签">${bookmarkSvg}${bookmarkedCount}</span>` : ""}
+          ${isRec ? `<span class="status-dot ${state.recState}" data-tooltip="正在录制"></span>` : ""}
+        `;
+
+        els.bookmarkFilterBtn.classList.toggle("bookmarked", state.onlyBookmarked);
+        els.bookmarkFilterBtn.setAttribute("data-tooltip", state.onlyBookmarked ? "显示全部字幕" : "仅看书签");
+        refreshTooltipFor(els.bookmarkFilterBtn);
+      }
+
+      function drawWaveform() {
+        const canvas = els.waveformCanvas;
+        const rect = els.waveformWrap.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+
+        const dpr = window.devicePixelRatio || 1;
+        canvas.width = Math.floor(rect.width * dpr);
+        canvas.height = Math.floor(rect.height * dpr);
+        const ctx = canvas.getContext("2d");
+        ctx.scale(dpr, dpr);
+
+        const w = rect.width;
+        const h = rect.height;
+        const s = getActiveSession();
+        const bars = getWaveform(s);
+        const dur = Math.max(s.durationMs, 1000);
+        const playRatio = Math.min(1, Math.max(0, state.currentMs / dur));
+
+        const style = getComputedStyle(document.documentElement);
+        const colIdle = style.getPropertyValue("--wave-idle").trim();
+        const colPlayed = style.getPropertyValue("--wave-played").trim();
+        const colHover = style.getPropertyValue("--wave-hover").trim();
+        const colRec = style.getPropertyValue("--rec").trim();
+        const colBookmark = style.getPropertyValue("--bookmark").trim();
+
+        ctx.clearRect(0, 0, w, h);
+
+        const step = w / bars.length;
+        const barW = Math.max(2, step * 0.56);
+        const centerY = h / 2;
+
+        for (let i = 0; i < bars.length; i++) {
+          const ratio = i / bars.length;
+          const amp = bars[i];
+          const barH = Math.max(4, amp * (h - 18));
+          const x = i * step + (step - barW) / 2;
+          const y = centerY - barH / 2;
+
+          if (ratio <= playRatio) {
+            ctx.fillStyle = colPlayed;
+          } else if (state.hoverRatio !== null && ratio <= state.hoverRatio) {
+            ctx.fillStyle = colHover;
+          } else {
+            ctx.fillStyle = colIdle;
+          }
+          ctx.beginPath();
+          ctx.roundRect(x, y, barW, barH, 1.5);
+          ctx.fill();
+        }
+
+        s.segments.forEach((seg) => {
+          if (!seg.bookmarked) return;
+          const bx = Math.min(w - 4, Math.max(4, (seg.startMs / dur) * w));
+          ctx.fillStyle = colBookmark;
+          ctx.beginPath();
+          ctx.arc(bx, 7, 3, 0, Math.PI * 2);
+          ctx.fill();
+        });
+
+        const px = Math.min(w - 1, Math.max(1, playRatio * w));
+        ctx.fillStyle = colRec;
+        ctx.fillRect(px - 1, 0, 2, h);
+      }
+
+      function renderPlayerControls() {
+        const s = getActiveSession();
+        const dur = Math.max(s.durationMs, 1000);
+        els.currentTimeReadout.textContent = formatTime(state.currentMs, true);
+        els.totalTimeReadout.textContent = formatTime(dur, true);
+        els.playIcon.style.display = state.isPlaying ? "none" : "block";
+        els.pauseIcon.style.display = state.isPlaying ? "block" : "none";
+        els.speedBtn.textContent = `${state.playbackRate}x`;
+      }
+
+      function getCurrentPlayingSegmentId(session) {
+        const ms = state.currentMs;
+        for (let i = 0; i < session.segments.length; i++) {
+          const seg = session.segments[i];
+          if (ms >= seg.startMs && ms <= seg.endMs) return seg.id;
+        }
+        return null;
+      }
+
+      function renderTranscript() {
+        const s = getActiveSession();
+        const q = state.searchQuery.trim().toLowerCase();
+        const playingId = getCurrentPlayingSegmentId(s);
+
+        let list = s.segments;
+        if (state.onlyBookmarked) {
+          list = list.filter((seg) => seg.bookmarked);
+        }
+
+        if (list.length === 0 && !(state.recState !== "idle" && state.recSessionId === s.id && state.interimText)) {
+          els.transcriptColumn.innerHTML = `<div class="empty-segments">${state.onlyBookmarked ? "暂无书签句子。" : "暂无字幕记录。"}</div>`;
+          return;
+        }
+
+        let html = "";
+        list.forEach((seg) => {
+          const isPlayingSeg = seg.id === playingId;
+          const isUnfinalized = seg.isFinal === false;
+          const matchesQuery = q && seg.text.toLowerCase().includes(q);
+          html += `
+            <div class="segment-row ${isPlayingSeg ? "playing" : ""} ${seg.bookmarked ? "bookmarked" : ""} ${isUnfinalized ? "unfinalized" : ""}" data-seg-id="${seg.id}" data-start-ms="${seg.startMs}" tabindex="0">
+              <span class="segment-time tabular">${formatTime(seg.startMs, true)}</span>
+              <div class="segment-text ${isUnfinalized ? "unfinalized" : ""}">${matchesQuery ? highlightText(seg.text, state.searchQuery) : escapeHtml(seg.text)}</div>
+              <div class="segment-actions">
+                ${isUnfinalized ? `<span class="pending-dot" data-tooltip="识别未结束，可能会自动纠正" aria-label="识别未结束"></span>` : ""}
+                <button class="icon-btn icon-btn-sm ${seg.bookmarked ? "bookmarked" : ""}" data-action="bookmark" data-seg-id="${seg.id}" type="button" data-tooltip="${seg.bookmarked ? "取消书签" : "打书签"}" aria-label="切换书签">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="${seg.bookmarked ? "currentColor" : "none"}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
+                  </svg>
+                </button>
+                <button class="icon-btn icon-btn-sm" data-action="play" data-start-ms="${seg.startMs}" type="button" data-tooltip="从此处播放" aria-label="从此处播放">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                </button>
+              </div>
+            </div>
+          `;
+        });
+
+        els.transcriptColumn.innerHTML = html;
+
+        els.transcriptColumn.querySelectorAll(".segment-row[data-start-ms]").forEach((row) => {
+          row.addEventListener("click", (e) => {
+            const actionBtn = e.target.closest("[data-action]");
+            if (actionBtn) {
+              e.stopPropagation();
+              const action = actionBtn.getAttribute("data-action");
+              if (action === "bookmark") {
+                toggleSegmentBookmark(Number(actionBtn.getAttribute("data-seg-id")));
+              } else if (action === "play") {
+                seekAndPlay(Number(actionBtn.getAttribute("data-start-ms")));
+              }
+              return;
+            }
+            seekAndPlay(Number(row.getAttribute("data-start-ms")));
+          });
+        });
+
+        updateInterimTranscriptRow();
+      }
+
+      function updateInterimTranscriptRow() {
+        const s = getActiveSession();
+        const showInterim = state.recState !== "idle" && state.recSessionId === s.id && Boolean(state.interimText);
+        let row = document.getElementById("liveInterimRow");
+
+        if (!showInterim) {
+          if (row) row.remove();
+          return;
+        }
+
+        const emptyEl = els.transcriptColumn.querySelector(".empty-segments");
+        if (emptyEl) emptyEl.remove();
+
+        if (!row) {
+          row = document.createElement("div");
+          row.id = "liveInterimRow";
+          row.className = "segment-row interim-segment unfinalized";
+          row.innerHTML = `
+            <span class="segment-time tabular" id="liveInterimTime"></span>
+            <div class="segment-text unfinalized" id="liveInterimTextWrap"><span id="liveInterimText"></span><span class="cursor-blink"></span></div>
+            <div class="segment-actions"><span class="pending-dot" data-tooltip="识别未结束，可能会自动纠正" aria-label="识别未结束"></span></div>
+          `;
+          els.transcriptColumn.appendChild(row);
+        }
+
+        const isUnfinalized = !state.interimIsFinal;
+        row.classList.toggle("unfinalized", isUnfinalized);
+        const textWrap = document.getElementById("liveInterimTextWrap");
+        if (textWrap) textWrap.classList.toggle("unfinalized", isUnfinalized);
+
+        const timeEl = document.getElementById("liveInterimTime");
+        const textEl = document.getElementById("liveInterimText");
+        if (timeEl) timeEl.textContent = formatTime(state.recElapsedMs, true);
+        if (textEl) textEl.textContent = state.interimText;
+      }
+
+      function seekAndPlay(ms) {
+        const s = getActiveSession();
+        state.playbackSessionId = s.id;
+        state.currentMs = Math.max(0, Math.min(s.durationMs, ms));
+        state.isPlaying = true;
+        renderPlayerControls();
+        drawWaveform();
+        renderTranscript();
+      }
+
+      function toggleSegmentBookmark(segId) {
+        const s = getActiveSession();
+        const seg = s.segments.find((item) => item.id === segId);
+        if (!seg) return;
+        seg.bookmarked = !seg.bookmarked;
+        renderWorkspaceHeader();
+        drawWaveform();
+        renderTranscript();
+        showToast(seg.bookmarked ? "已打书签" : "已取消书签");
+      }
+
+      function bookmarkLatest() {
+        const targetSession = state.recState !== "idle"
+          ? state.sessions.find((s) => s.id === state.recSessionId)
+          : getActiveSession();
+        if (!targetSession || targetSession.segments.length === 0) {
+          showToast("暂无可标记字幕");
+          return;
+        }
+        const latest = targetSession.segments[targetSession.segments.length - 1];
+        latest.bookmarked = true;
+        if (targetSession.id === state.activeSessionId) {
+          renderWorkspaceHeader();
+          drawWaveform();
+          renderTranscript();
+        }
+        showToast("已打书签");
+      }
+
+      function renderSourceToggle() {
+        const isMixed = state.inputSource === "mixed";
+        els.sourceIconMic.style.display = isMixed ? "none" : "block";
+        els.sourceIconMixed.style.display = isMixed ? "block" : "none";
+        els.sourceToggleBtn.classList.toggle("mixed", isMixed);
+        els.sourceToggleBtn.setAttribute(
+          "data-tooltip",
+          isMixed ? "当前音源：系统音频 + 麦克风（点击切换）" : "当前音源：麦克风（点击切换）"
+        );
+        refreshTooltipFor(els.sourceToggleBtn);
+      }
+
+      function renderRecordingChrome() {
+        const isRec = state.recState === "recording";
+        const isPaused = state.recState === "paused";
+        const isActive = isRec || isPaused;
+
+        els.trayStatusDot.className = `status-dot ${isRec ? "recording" : isPaused ? "paused" : ""}`;
+        els.popoverStatusDot.className = `status-dot ${isRec ? "recording" : isPaused ? "paused" : ""}`;
+        els.hudStatusDot.className = `status-dot ${isRec ? "recording" : isPaused ? "paused" : ""}`;
+
+        els.trayTimerText.style.display = isActive ? "inline" : "none";
+        els.trayTimerText.textContent = formatTime(state.recElapsedMs, false);
+        els.popoverTimer.textContent = formatTime(state.recElapsedMs, true);
+        els.hudTimerText.style.display = isActive ? "inline" : "none";
+        els.hudTimerText.textContent = formatTime(state.recElapsedMs, false);
+
+        els.popoverStatusLabel.textContent = isRec ? "录制中" : isPaused ? "已暂停" : "待机";
+        els.trayRecBtnLabel.textContent = isActive ? "停止" : "录音";
+        els.trayRecIconMic.style.display = isActive ? "none" : "block";
+        els.trayRecIconStop.style.display = isActive ? "block" : "none";
+
+        els.trayPauseRecBtn.disabled = !isActive;
+        els.trayPauseLabel.textContent = isPaused ? "继续" : "暂停";
+
+        els.sidebarRecordBtn.className = isActive ? "btn btn-recording" : "btn btn-primary";
+        els.sidebarIconMic.style.display = isActive ? "none" : "block";
+        els.sidebarIconStop.style.display = isActive ? "block" : "none";
+        els.sidebarRecText.textContent = isActive ? "停止" : "录音";
+
+        els.hudPauseBtn.style.display = isActive ? "inline-flex" : "none";
+        els.hudStopBtn.style.display = isActive ? "inline-flex" : "none";
+        els.hudPauseIcon.style.display = isPaused ? "none" : "block";
+        els.hudResumeIcon.style.display = isPaused ? "block" : "none";
+        els.hudPauseBtn.setAttribute("data-tooltip", isPaused ? "继续录音" : "暂停录音");
+        refreshTooltipFor(els.hudPauseBtn);
+      }
+
+      function updateRecordingTimers() {
+        const shortTime = formatTime(state.recElapsedMs, false);
+        els.trayTimerText.textContent = shortTime;
+        els.popoverTimer.textContent = formatTime(state.recElapsedMs, true);
+        els.hudTimerText.textContent = shortTime;
+        if (state.recSessionId === state.activeSessionId) {
+          const s = getActiveSession();
+          els.totalTimeReadout.textContent = formatTime(Math.max(s.durationMs, 1000), true);
+        }
+      }
+
+      function renderHudCaptions() {
+        const targetSession = state.recState !== "idle"
+          ? state.sessions.find((s) => s.id === state.recSessionId)
+          : getActiveSession();
+
+        if (state.recState === "idle") {
+          const segs = targetSession ? targetSession.segments : [];
+          const prev = segs.length >= 2 ? segs[segs.length - 2].text : "点击「录音」后，这里会实时显示语音转写字幕。";
+          const curr = segs.length >= 1 ? segs[segs.length - 1].text : "当前处于待机状态，点击历史字幕可直接定位回放。";
+          els.hudPrevLine.textContent = prev;
+          els.hudCurrentLine.className = "hud-line";
+          els.hudCurrentText.textContent = curr;
+          els.hudCursor.style.display = "none";
+          return;
+        }
+
+        const segs = targetSession.segments;
+        const lastFinal = segs.length > 0 ? segs[segs.length - 1].text : "麦克风已就绪，正在监听语音输入...";
+        els.hudPrevLine.textContent = lastFinal;
+        els.hudCurrentLine.className = state.interimText && !state.interimIsFinal ? "hud-line unfinalized" : "hud-line interim";
+        els.hudCurrentText.textContent = state.interimText || (state.recState === "paused" ? "已暂停" : "正在识别...");
+        els.hudCursor.style.display = "inline-block";
+      }
+
+      function renderShellVisibility() {
+        els.mainWindow.classList.toggle("hidden", !state.windowVisible);
+        els.stageEmptyState.classList.toggle("visible", !state.windowVisible);
+        els.trayWindowLabel.textContent = state.windowVisible ? "隐藏窗口" : "打开窗口";
+
+        els.captionHud.classList.toggle("hidden", !state.hudVisible);
+        els.captionHud.classList.toggle("solid", state.hudSolid);
+        els.topHudToggleBtn.classList.toggle("active", state.hudVisible);
+        els.trayHudStateHint.textContent = state.hudVisible ? "开" : "关";
+        els.hudOpacityBtn.classList.toggle("active", state.hudSolid);
+
+        const isLight = state.theme === "light";
+        document.documentElement.setAttribute("data-theme", state.theme);
+        els.themeIconSun.style.display = isLight ? "block" : "none";
+        els.themeIconMoon.style.display = isLight ? "none" : "block";
+        els.trayThemeHint.textContent = isLight ? "浅色" : "暗黑";
+
+        applyCaptionColors();
+        els.workspaceView.classList.toggle("hidden", state.settingsOpen);
+        els.settingsView.classList.toggle("hidden", !state.settingsOpen);
+        els.openSettingsBtn.classList.toggle("active", state.settingsOpen);
+        els.openSettingsBtn.setAttribute("data-tooltip", state.settingsOpen ? "返回历史回溯" : "设置 (⌘,)");
+        refreshTooltipFor(els.openSettingsBtn);
+        syncSettingsControls();
+      }
+
+      function getEffectiveFinalColor() {
+        if (state.finalCaptionColor) return state.finalCaptionColor;
+        return state.theme === "light" ? "#111111" : "#ededed";
+      }
+
+      function getEffectivePendingColor() {
+        if (state.pendingCaptionColor) return state.pendingCaptionColor;
+        return state.theme === "light" ? "#0284c7" : "#60a5fa";
+      }
+
+      function applyCaptionColors() {
+        const rootStyle = document.documentElement.style;
+        if (state.finalCaptionColor) rootStyle.setProperty("--caption-final", state.finalCaptionColor);
+        else rootStyle.removeProperty("--caption-final");
+
+        if (state.pendingCaptionColor) rootStyle.setProperty("--caption-pending", state.pendingCaptionColor);
+        else rootStyle.removeProperty("--caption-pending");
+
+        const effFinal = getEffectiveFinalColor().toLowerCase();
+        const effPending = getEffectivePendingColor().toLowerCase();
+
+        const finalPicker = document.getElementById("settingFinalColorPicker");
+        const pendingPicker = document.getElementById("settingPendingColorPicker");
+        if (finalPicker) finalPicker.value = effFinal;
+        if (pendingPicker) pendingPicker.value = effPending;
+
+        document.querySelectorAll("[data-final-color]").forEach((btn) => {
+          btn.classList.toggle("active", btn.getAttribute("data-final-color").toLowerCase() === effFinal);
+        });
+        document.querySelectorAll("[data-pending-color]").forEach((btn) => {
+          btn.classList.toggle("active", btn.getAttribute("data-pending-color").toLowerCase() === effPending);
+        });
+      }
+
+      function syncSettingsControls() {
+        document.querySelectorAll("[data-settings-tab]").forEach((btn) => {
+          btn.classList.toggle("active", btn.getAttribute("data-settings-tab") === state.settingsTab);
+        });
+        document.querySelectorAll("[data-settings-pane]").forEach((pane) => {
+          pane.classList.toggle("active", pane.getAttribute("data-settings-pane") === state.settingsTab);
+        });
+        document.querySelectorAll("[data-set-theme]").forEach((btn) => {
+          btn.classList.toggle("active", btn.getAttribute("data-set-theme") === state.theme);
+        });
+        document.querySelectorAll("[data-set-hud-size]").forEach((btn) => {
+          btn.classList.toggle("active", btn.getAttribute("data-set-hud-size") === state.hudSize);
+        });
+        document.querySelectorAll("[data-set-hud-solid]").forEach((btn) => {
+          btn.classList.toggle("active", btn.getAttribute("data-set-hud-solid") === String(state.hudSolid));
+        });
+        document.querySelectorAll("[data-set-source]").forEach((btn) => {
+          btn.classList.toggle("active", btn.getAttribute("data-set-source") === state.inputSource);
+        });
+        document.querySelectorAll("[data-set-codec]").forEach((btn) => {
+          btn.classList.toggle("active", btn.getAttribute("data-set-codec") === state.audioCodec);
+        });
+        document.querySelectorAll("[data-set-asr-mode]").forEach((btn) => {
+          btn.classList.toggle("active", btn.getAttribute("data-set-asr-mode") === state.asrMode);
+        });
+
+        const keepBg = document.getElementById("settingKeepBgToggle");
+        const autoLaunch = document.getElementById("settingAutoLaunchToggle");
+        if (keepBg) keepBg.setAttribute("aria-checked", String(state.keepInBackground));
+        if (autoLaunch) autoLaunch.setAttribute("aria-checked", String(state.autoLaunch));
+
+        const localPanel = document.getElementById("asrLocalPanel");
+        const cloudPanel = document.getElementById("asrCloudPanel");
+        if (localPanel && cloudPanel) {
+          localPanel.style.display = state.asrMode === "local" ? "block" : "none";
+          cloudPanel.style.display = state.asrMode === "cloud" ? "block" : "none";
+        }
+
+        const cardSV = document.getElementById("modelCardSenseVoice");
+        const cardPF = document.getElementById("modelCardParaformer");
+        const btnSV = document.getElementById("btnUseSenseVoice");
+        const btnPF = document.getElementById("btnUseParaformer");
+        if (cardSV && cardPF && btnSV && btnPF) {
+          cardSV.classList.toggle("active", state.localModel === "sensevoice");
+          cardPF.classList.toggle("active", state.localModel === "paraformer");
+          btnSV.textContent = state.localModel === "sensevoice" ? "使用中" : "启用";
+          btnSV.className = state.localModel === "sensevoice" ? "btn btn-primary btn-sm" : "btn btn-sm";
+          if (!state.paraformerDownloaded) {
+            btnPF.textContent = "下载并启用";
+            btnPF.className = "btn btn-sm";
+          } else {
+            btnPF.textContent = state.localModel === "paraformer" ? "使用中" : "启用";
+            btnPF.className = state.localModel === "paraformer" ? "btn btn-primary btn-sm" : "btn btn-sm";
+          }
+        }
+      }
+
+      function renderAll() {
+        renderShellVisibility();
+        renderSourceToggle();
+        renderRecordingChrome();
+        renderSessionList();
+        renderWorkspaceHeader();
+        renderPlayerControls();
+        drawWaveform();
+        renderTranscript();
+        renderHudCaptions();
+      }
+
+      function startRecording() {
+        const now = new Date();
+        const hh = String(now.getHours()).padStart(2, "0");
+        const mm = String(now.getMinutes()).padStart(2, "0");
+        const id = "sess_live_" + Date.now();
+        const newSession = {
+          id,
+          title: `实时录音 ${hh}:${mm}`,
+          dateGroup: "今天",
+          dateLabel: `今天 ${hh}:${mm}`,
+          sourceType: state.inputSource,
+          codec: state.audioCodec,
+          asrProvider: state.asrMode === "local"
+            ? (state.localModel === "sensevoice" ? "sherpa-onnx (SenseVoice)" : "sherpa-onnx (Paraformer)")
+            : document.getElementById("settingCloudProvider").value,
+          durationMs: 1000,
+          segments: []
+        };
+        state.sessions.unshift(newSession);
+        state.activeSessionId = id;
+        state.playbackSessionId = id;
+        state.isPlaying = false;
+        state.currentMs = 0;
+
+        state.recState = "recording";
+        state.recSessionId = id;
+        state.recElapsedMs = 0;
+        state.liveLineIndex = 0;
+        state.liveCharIndex = 0;
+        state.interimText = "";
+        state.interimIsFinal = false;
+        state.hudVisible = true;
+
+        renderAll();
+        showToast("已开始录音");
+      }
+
+      function stopRecording() {
+        if (state.recState === "idle") return;
+        const recSession = state.sessions.find((s) => s.id === state.recSessionId);
+        if (recSession && state.interimText.trim()) {
+          recSession.segments.push({
+            id: state.nextSegId++,
+            startMs: Math.max(0, state.recElapsedMs - 3000),
+            endMs: state.recElapsedMs,
+            text: state.interimText.trim(),
+            bookmarked: false,
+            isFinal: true
+          });
+        }
+        if (recSession) {
+          recSession.durationMs = Math.max(recSession.durationMs, state.recElapsedMs, 4000);
+        }
+        state.recState = "idle";
+        state.recSessionId = null;
+        state.interimText = "";
+        state.interimIsFinal = false;
+        renderAll();
+        showToast("已停止并保存");
+      }
+
+      function togglePauseRecording() {
+        if (state.recState === "recording") {
+          state.recState = "paused";
+          showToast("已暂停");
+        } else if (state.recState === "paused") {
+          state.recState = "recording";
+          showToast("继续录音");
+        }
+        renderRecordingChrome();
+        renderHudCaptions();
+        renderSessionList();
+      }
+
+      function buildExportContent(format) {
+        const s = getActiveSession();
+        if (format === "md") {
+          const lines = [
+            `# ${s.title}`,
+            ``,
+            `- 时间：${s.dateLabel}`,
+            `- 音源：${s.sourceType === "mixed" ? "系统音频 + 麦克风" : "麦克风"}`,
+            `- 格式：${s.codec} / ${s.asrProvider}`,
+            ``
+          ];
+          s.segments.forEach((seg) => {
+            const mark = seg.bookmarked ? " [书签]" : "";
+            lines.push(`- **[${formatTime(seg.startMs, true)}]**${mark} ${seg.text}`);
+          });
+          return lines.join("\n");
+        }
+        if (format === "srt") {
+          return s.segments.map((seg, idx) => (
+            `${idx + 1}\n${formatSrtTime(seg.startMs)} --> ${formatSrtTime(seg.endMs)}\n${seg.text}\n`
+          )).join("\n");
+        }
+        return s.segments.map((seg) => `[${formatTime(seg.startMs, true)}] ${seg.text}`).join("\n");
+      }
+
+      function openExportModal() {
+        state.exportOpen = true;
+        els.exportModal.classList.add("open");
+        updateExportPreview();
+      }
+
+      function closeExportModal() {
+        state.exportOpen = false;
+        els.exportModal.classList.remove("open");
+      }
+
+      function updateExportPreview() {
+        const s = getActiveSession();
+        const text = buildExportContent(state.exportFormat);
+        els.exportPreview.value = text;
+        els.exportStats.textContent = `${s.segments.length} 句 / ${text.length} 字`;
+        document.querySelectorAll(".modal-tab").forEach((tab) => {
+          tab.classList.toggle("active", tab.getAttribute("data-format") === state.exportFormat);
+        });
+      }
+
+      els.trayTriggerBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.trayOpen = !state.trayOpen;
+        els.trayPopover.classList.toggle("open", state.trayOpen);
+        els.trayTriggerBtn.setAttribute("aria-expanded", String(state.trayOpen));
+      });
+
+      document.addEventListener("click", (e) => {
+        if (state.trayOpen && !els.trayPopover.contains(e.target) && e.target !== els.trayTriggerBtn) {
+          state.trayOpen = false;
+          els.trayPopover.classList.remove("open");
+          els.trayTriggerBtn.setAttribute("aria-expanded", "false");
+        }
+      });
+
+      els.trayToggleRecBtn.addEventListener("click", () => {
+        if (state.recState === "idle") startRecording();
+        else stopRecording();
+      });
+
+      els.sidebarRecordBtn.addEventListener("click", () => {
+        if (state.recState === "idle") startRecording();
+        else stopRecording();
+      });
+
+      els.sourceToggleBtn.addEventListener("click", () => {
+        state.inputSource = state.inputSource === "mic" ? "mixed" : "mic";
+        renderSourceToggle();
+        showToast(state.inputSource === "mixed" ? "音源：系统 + 麦克风" : "音源：麦克风");
+      });
+
+      els.trayPauseRecBtn.addEventListener("click", togglePauseRecording);
+      els.hudPauseBtn.addEventListener("click", togglePauseRecording);
+      els.hudStopBtn.addEventListener("click", stopRecording);
+
+      els.trayBookmarkBtn.addEventListener("click", bookmarkLatest);
+      els.hudBookmarkBtn.addEventListener("click", bookmarkLatest);
+
+      function toggleHud() {
+        state.hudVisible = !state.hudVisible;
+        renderShellVisibility();
+      }
+
+      els.topHudToggleBtn.addEventListener("click", toggleHud);
+      els.trayToggleHudBtn.addEventListener("click", toggleHud);
+      els.hudHideBtn.addEventListener("click", () => {
+        state.hudVisible = false;
+        renderShellVisibility();
+      });
+
+      function toggleTheme() {
+        state.theme = state.theme === "dark" ? "light" : "dark";
+        renderShellVisibility();
+        drawWaveform();
+      }
+
+      els.topThemeToggleBtn.addEventListener("click", toggleTheme);
+      els.trayThemeBtn.addEventListener("click", toggleTheme);
+
+      function setWindowVisible(visible) {
+        state.windowVisible = visible;
+        renderShellVisibility();
+        if (visible) {
+          requestAnimationFrame(drawWaveform);
+        } else {
+          showToast("主窗口已隐藏，后台继续运行");
+        }
+      }
+
+      els.closeWindowBtn.addEventListener("click", () => setWindowVisible(false));
+      els.minWindowBtn.addEventListener("click", () => setWindowVisible(false));
+      els.reopenWindowBtn.addEventListener("click", () => setWindowVisible(true));
+      els.trayToggleWindowBtn.addEventListener("click", () => setWindowVisible(!state.windowVisible));
+
+      function openSettings(tab) {
+        if (tab) state.settingsTab = tab;
+        state.settingsOpen = true;
+        if (!state.windowVisible) setWindowVisible(true);
+        else renderShellVisibility();
+      }
+
+      function closeSettings() {
+        state.settingsOpen = false;
+        renderShellVisibility();
+        requestAnimationFrame(drawWaveform);
+      }
+
+      els.openSettingsBtn.addEventListener("click", () => {
+        if (state.settingsOpen) closeSettings();
+        else openSettings();
+      });
+
+      els.settingsBackBtn.addEventListener("click", closeSettings);
+
+      els.traySettingsBtn.addEventListener("click", () => {
+        state.trayOpen = false;
+        els.trayPopover.classList.remove("open");
+        els.trayTriggerBtn.setAttribute("aria-expanded", "false");
+        openSettings();
+      });
+
+      document.querySelectorAll("[data-settings-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.settingsTab = btn.getAttribute("data-settings-tab");
+          syncSettingsControls();
+        });
+      });
+
+      document.querySelectorAll("[data-set-theme]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.theme = btn.getAttribute("data-set-theme");
+          renderShellVisibility();
+          drawWaveform();
+        });
+      });
+
+      const hudLabelsMap = { sm: "S", md: "M", lg: "L" };
+      document.querySelectorAll("[data-set-hud-size]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.hudSize = btn.getAttribute("data-set-hud-size");
+          els.captionHud.setAttribute("data-size", state.hudSize);
+          els.hudSizeBtn.setAttribute("data-tooltip", `切换字幕字号 (${hudLabelsMap[state.hudSize]})`);
+          syncSettingsControls();
+        });
+      });
+
+      document.querySelectorAll("[data-set-hud-solid]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.hudSolid = btn.getAttribute("data-set-hud-solid") === "true";
+          renderShellVisibility();
+        });
+      });
+
+      document.querySelectorAll("[data-final-color]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.finalCaptionColor = btn.getAttribute("data-final-color");
+          applyCaptionColors();
+        });
+      });
+
+      document.querySelectorAll("[data-pending-color]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.pendingCaptionColor = btn.getAttribute("data-pending-color");
+          applyCaptionColors();
+        });
+      });
+
+      document.getElementById("settingFinalColorPicker").addEventListener("input", (e) => {
+        state.finalCaptionColor = e.target.value;
+        applyCaptionColors();
+      });
+
+      document.getElementById("settingPendingColorPicker").addEventListener("input", (e) => {
+        state.pendingCaptionColor = e.target.value;
+        applyCaptionColors();
+      });
+
+      document.getElementById("resetFinalColorBtn").addEventListener("click", () => {
+        state.finalCaptionColor = null;
+        applyCaptionColors();
+        showToast("已恢复默认字幕颜色");
+      });
+
+      document.getElementById("resetPendingColorBtn").addEventListener("click", () => {
+        state.pendingCaptionColor = null;
+        applyCaptionColors();
+        showToast("已恢复默认提示颜色");
+      });
+
+      document.querySelectorAll("[data-set-source]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.inputSource = btn.getAttribute("data-set-source");
+          renderSourceToggle();
+          syncSettingsControls();
+        });
+      });
+
+      document.querySelectorAll("[data-set-codec]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.audioCodec = btn.getAttribute("data-set-codec");
+          syncSettingsControls();
+          showToast(`录音格式：${state.audioCodec}`);
+        });
+      });
+
+      document.querySelectorAll("[data-set-asr-mode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.asrMode = btn.getAttribute("data-set-asr-mode");
+          syncSettingsControls();
+        });
+      });
+
+      document.getElementById("settingKeepBgToggle").addEventListener("click", () => {
+        state.keepInBackground = !state.keepInBackground;
+        syncSettingsControls();
+      });
+
+      document.getElementById("settingAutoLaunchToggle").addEventListener("click", () => {
+        state.autoLaunch = !state.autoLaunch;
+        syncSettingsControls();
+      });
+
+      const vadRange = document.getElementById("settingVadRange");
+      const vadVal = document.getElementById("settingVadValue");
+      vadRange.addEventListener("input", () => {
+        state.vadSilenceMs = Number(vadRange.value);
+        vadVal.textContent = `${state.vadSilenceMs} ms`;
+      });
+
+      document.getElementById("btnUseSenseVoice").addEventListener("click", () => {
+        state.localModel = "sensevoice";
+        syncSettingsControls();
+        showToast("已切换为 SenseVoice Small");
+      });
+
+      document.getElementById("btnUseParaformer").addEventListener("click", () => {
+        if (!state.paraformerDownloaded) {
+          const btn = document.getElementById("btnUseParaformer");
+          btn.textContent = "下载中...";
+          btn.disabled = true;
+          setTimeout(() => {
+            state.paraformerDownloaded = true;
+            state.localModel = "paraformer";
+            btn.disabled = false;
+            syncSettingsControls();
+            showToast("Paraformer 模型已就绪并启用");
+          }, 700);
+        } else {
+          state.localModel = "paraformer";
+          syncSettingsControls();
+          showToast("已切换为 Paraformer Streaming");
+        }
+      });
+
+      document.getElementById("toggleApiKeyBtn").addEventListener("click", () => {
+        const keyInput = document.getElementById("settingCloudKey");
+        keyInput.type = keyInput.type === "password" ? "text" : "password";
+      });
+
+      document.getElementById("testCloudBtn").addEventListener("click", () => {
+        showToast("WebSocket 握手测试成功 (38 ms)");
+      });
+
+      document.getElementById("copyDataDirBtn").addEventListener("click", async () => {
+        const val = document.getElementById("settingDataDir").value;
+        try {
+          await navigator.clipboard.writeText(val);
+        } catch {}
+        showToast("已复制目录路径");
+      });
+
+      document.getElementById("rebuildFtsBtn").addEventListener("click", () => {
+        showToast("已重建 FTS5 trigram 全文索引");
+      });
+
+      els.searchInput.addEventListener("input", () => {
+        state.searchQuery = els.searchInput.value;
+        const hasText = state.searchQuery.length > 0;
+        els.searchKbd.style.display = hasText ? "none" : "inline-block";
+        els.searchClearBtn.classList.toggle("visible", hasText);
+        renderSessionList();
+        renderTranscript();
+      });
+
+      els.searchClearBtn.addEventListener("click", () => {
+        state.searchQuery = "";
+        els.searchInput.value = "";
+        els.searchKbd.style.display = "inline-block";
+        els.searchClearBtn.classList.remove("visible");
+        renderSessionList();
+        renderTranscript();
+        els.searchInput.focus();
+      });
+
+      els.sessionTitleInput.addEventListener("change", () => {
+        const s = getActiveSession();
+        const val = els.sessionTitleInput.value.trim();
+        if (val) {
+          s.title = val;
+          renderSessionList();
+        } else {
+          els.sessionTitleInput.value = s.title;
+        }
+      });
+
+      els.bookmarkFilterBtn.addEventListener("click", () => {
+        state.onlyBookmarked = !state.onlyBookmarked;
+        renderWorkspaceHeader();
+        renderTranscript();
+      });
+
+      els.openExportBtn.addEventListener("click", openExportModal);
+      els.closeExportBtn.addEventListener("click", closeExportModal);
+      els.exportModal.addEventListener("click", (e) => {
+        if (e.target === els.exportModal) closeExportModal();
+      });
+
+      document.querySelectorAll(".modal-tab").forEach((tab) => {
+        tab.addEventListener("click", () => {
+          state.exportFormat = tab.getAttribute("data-format");
+          updateExportPreview();
+        });
+      });
+
+      els.copyExportBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(els.exportPreview.value);
+          showToast("已复制");
+        } catch {
+          els.exportPreview.select();
+          document.execCommand("copy");
+          showToast("已复制");
+        }
+      });
+
+      els.downloadExportBtn.addEventListener("click", () => {
+        const s = getActiveSession();
+        const blob = new Blob([els.exportPreview.value], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${s.title.replace(/\s+/g, "_")}.${state.exportFormat}`;
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast(`已导出 .${state.exportFormat}`);
+      });
+
+      function scrubToPointer(clientX) {
+        const rect = els.waveformWrap.getBoundingClientRect();
+        const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+        const s = getActiveSession();
+        state.hoverRatio = ratio;
+        state.currentMs = Math.round(ratio * Math.max(s.durationMs, 1000));
+        els.waveformHoverTime.style.left = `${ratio * rect.width}px`;
+        els.waveformHoverTime.textContent = formatTime(state.currentMs, false);
+        renderPlayerControls();
+        drawWaveform();
+        renderTranscript();
+      }
+
+      els.waveformWrap.addEventListener("pointerdown", (e) => {
+        state.draggingWave = true;
+        els.waveformWrap.setPointerCapture(e.pointerId);
+        scrubToPointer(e.clientX);
+      });
+
+      els.waveformWrap.addEventListener("pointermove", (e) => {
+        const rect = els.waveformWrap.getBoundingClientRect();
+        const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+        const s = getActiveSession();
+        state.hoverRatio = ratio;
+        els.waveformHoverTime.style.left = `${ratio * rect.width}px`;
+        els.waveformHoverTime.textContent = formatTime(ratio * Math.max(s.durationMs, 1000), false);
+        if (state.draggingWave) {
+          scrubToPointer(e.clientX);
+        } else {
+          drawWaveform();
+        }
+      });
+
+      els.waveformWrap.addEventListener("pointerup", () => {
+        state.draggingWave = false;
+      });
+
+      els.waveformWrap.addEventListener("mouseleave", () => {
+        state.hoverRatio = null;
+        drawWaveform();
+      });
+
+      function togglePlayPause() {
+        const s = getActiveSession();
+        if (state.currentMs >= s.durationMs) state.currentMs = 0;
+        state.playbackSessionId = s.id;
+        state.isPlaying = !state.isPlaying;
+        renderPlayerControls();
+      }
+
+      els.playPauseBtn.addEventListener("click", togglePlayPause);
+
+      els.skipBackBtn.addEventListener("click", () => {
+        state.currentMs = Math.max(0, state.currentMs - 5000);
+        renderPlayerControls();
+        drawWaveform();
+        renderTranscript();
+      });
+
+      els.skipForwardBtn.addEventListener("click", () => {
+        const s = getActiveSession();
+        state.currentMs = Math.min(s.durationMs, state.currentMs + 5000);
+        renderPlayerControls();
+        drawWaveform();
+        renderTranscript();
+      });
+
+      const speeds = [0.75, 1.0, 1.25, 1.5, 2.0];
+      els.speedBtn.addEventListener("click", () => {
+        const idx = speeds.indexOf(state.playbackRate);
+        state.playbackRate = speeds[(idx + 1) % speeds.length];
+        renderPlayerControls();
+      });
+
+      const hudSizes = ["sm", "md", "lg"];
+      const hudLabels = { sm: "S", md: "M", lg: "L" };
+      els.hudSizeBtn.addEventListener("click", () => {
+        const idx = hudSizes.indexOf(state.hudSize);
+        state.hudSize = hudSizes[(idx + 1) % hudSizes.length];
+        els.captionHud.setAttribute("data-size", state.hudSize);
+        els.hudSizeBtn.setAttribute("data-tooltip", `切换字幕字号 (${hudLabels[state.hudSize]})`);
+        refreshTooltipFor(els.hudSizeBtn);
+        syncSettingsControls();
+        showToast(`字号 ${hudLabels[state.hudSize]}`);
+      });
+
+      els.hudOpacityBtn.addEventListener("click", () => {
+        state.hudSolid = !state.hudSolid;
+        renderShellVisibility();
+      });
+
+      let dragStart = null;
+      els.hudDragHandle.addEventListener("pointerdown", (e) => {
+        if (e.target.closest("button")) return;
+        const rect = els.captionHud.getBoundingClientRect();
+        els.captionHud.style.left = `${rect.left}px`;
+        els.captionHud.style.top = `${rect.top}px`;
+        els.captionHud.style.bottom = "auto";
+        els.captionHud.style.transform = "none";
+        dragStart = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+        els.hudDragHandle.setPointerCapture(e.pointerId);
+      });
+
+      els.hudDragHandle.addEventListener("pointermove", (e) => {
+        if (!dragStart) return;
+        const maxLeft = window.innerWidth - els.captionHud.offsetWidth - 8;
+        const maxTop = window.innerHeight - els.captionHud.offsetHeight - 8;
+        const nextLeft = Math.min(maxLeft, Math.max(8, e.clientX - dragStart.x));
+        const nextTop = Math.min(maxTop, Math.max(34, e.clientY - dragStart.y));
+        els.captionHud.style.left = `${nextLeft}px`;
+        els.captionHud.style.top = `${nextTop}px`;
+      });
+
+      els.hudDragHandle.addEventListener("pointerup", () => {
+        dragStart = null;
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+          e.preventDefault();
+          if (state.settingsOpen) closeSettings();
+          else openSettings();
+          return;
+        }
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+          e.preventDefault();
+          if (!state.windowVisible) setWindowVisible(true);
+          if (state.settingsOpen) closeSettings();
+          els.searchInput.focus();
+          els.searchInput.select();
+          return;
+        }
+        if (e.key === "Escape") {
+          if (state.exportOpen) closeExportModal();
+          else if (state.trayOpen) {
+            state.trayOpen = false;
+            els.trayPopover.classList.remove("open");
+          } else if (state.settingsOpen) {
+            closeSettings();
+          }
+          return;
+        }
+        const tag = (document.activeElement && document.activeElement.tagName || "").toLowerCase();
+        if (e.code === "Space" && tag !== "input" && tag !== "textarea" && tag !== "select") {
+          e.preventDefault();
+          if (state.windowVisible && !state.exportOpen && !state.settingsOpen) togglePlayPause();
+        }
+      });
+
+      let lastPlayingSegId = null;
+      setInterval(() => {
+        if (state.isPlaying && !state.draggingWave) {
+          const s = getActiveSession();
+          state.currentMs += 100 * state.playbackRate;
+          if (state.currentMs >= s.durationMs) {
+            state.currentMs = s.durationMs;
+            state.isPlaying = false;
+          }
+          renderPlayerControls();
+          drawWaveform();
+          const currentSegId = getCurrentPlayingSegmentId(s);
+          if (currentSegId !== lastPlayingSegId) {
+            lastPlayingSegId = currentSegId;
+            renderTranscript();
+            const activeRow = els.transcriptColumn.querySelector(".segment-row.playing");
+            if (activeRow) {
+              activeRow.scrollIntoView({ block: "nearest", behavior: "smooth" });
+            }
+          }
+        }
+      }, 100);
+
+      setInterval(() => {
+        if (state.recState === "recording") {
+          state.recElapsedMs += 120;
+          const recSession = state.sessions.find((s) => s.id === state.recSessionId);
+          if (recSession) {
+            recSession.durationMs = Math.max(recSession.durationMs, state.recElapsedMs);
+            const item = liveScriptLines[state.liveLineIndex % liveScriptLines.length];
+            state.liveCharIndex += 1;
+            if (state.liveCharIndex <= item.draft.length) {
+              state.interimIsFinal = false;
+              state.interimText = item.draft.slice(0, state.liveCharIndex);
+            } else if (state.liveCharIndex <= item.draft.length + 5) {
+              state.interimIsFinal = false;
+              state.interimText = item.draft;
+            } else if (state.liveCharIndex <= item.draft.length + 13) {
+              // 模拟上下文纠错更新（仍处于未结束状态 isFinal = false）
+              state.interimIsFinal = false;
+              state.interimText = item.final;
+            } else {
+              // 断句结束，置为 isFinal = true 并落库转为标准文字颜色
+              const startMs = Math.max(0, state.recElapsedMs - (item.draft.length + 13) * 120);
+              recSession.segments.push({
+                id: state.nextSegId++,
+                startMs,
+                endMs: state.recElapsedMs,
+                text: item.final,
+                bookmarked: false,
+                isFinal: true
+              });
+              state.liveLineIndex += 1;
+              state.liveCharIndex = 0;
+              state.interimText = "";
+              state.interimIsFinal = false;
+              if (recSession.id === state.activeSessionId) {
+                renderWorkspaceHeader();
+                renderSessionList();
+                renderTranscript();
+                drawWaveform();
+                els.transcriptScroll.scrollTop = els.transcriptScroll.scrollHeight;
+              }
+            }
+            if (recSession.id === state.activeSessionId && state.interimText) {
+              updateInterimTranscriptRow();
+            }
+          }
+          updateRecordingTimers();
+          renderHudCaptions();
+
+          const energy = 0.35 + Math.random() * 0.65;
+          levelBars.forEach((bar, idx) => {
+            const dist = Math.abs(idx - 5.5) / 6;
+            const h = Math.max(3, Math.round((energy * (1 - dist * 0.45) + Math.random() * 0.25) * 11));
+            bar.style.height = `${h}px`;
+            bar.style.background = h > 8 ? "var(--rec)" : "var(--fg-secondary)";
+          });
+        } else {
+          levelBars.forEach((bar) => {
+            bar.style.height = "3px";
+            bar.style.background = "var(--muted-dim)";
+          });
+        }
+      }, 120);
+
+      function updateClock() {
+        const now = new Date();
+        els.menubarClock.textContent = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+      }
+      updateClock();
+      setInterval(updateClock, 15000);
+
+      window.addEventListener("resize", () => {
+        if (state.windowVisible) drawWaveform();
+      });
+
+      // Custom Tooltip Controller
+      const appTooltip = document.getElementById("appTooltip");
+      let tooltipTarget = null;
+      let tooltipTimer = null;
+
+      function positionTooltip(target) {
+        const text = target.getAttribute("data-tooltip");
+        if (!text) return;
+        appTooltip.textContent = text;
+        appTooltip.classList.add("visible");
+
+        const rect = target.getBoundingClientRect();
+        const tipRect = appTooltip.getBoundingClientRect();
+        const pad = 8;
+
+        let top = rect.top - tipRect.height - 7;
+        if (top < 32) {
+          top = rect.bottom + 7;
+        }
+        let left = rect.left + (rect.width - tipRect.width) / 2;
+        left = Math.min(window.innerWidth - tipRect.width - pad, Math.max(pad, left));
+
+        appTooltip.style.top = `${Math.round(top)}px`;
+        appTooltip.style.left = `${Math.round(left)}px`;
+      }
+
+      function showTooltip(target, immediate) {
+        clearTimeout(tooltipTimer);
+        tooltipTarget = target;
+        if (immediate) {
+          positionTooltip(target);
+        } else {
+          tooltipTimer = setTimeout(() => {
+            if (tooltipTarget === target && document.contains(target)) {
+              positionTooltip(target);
+            }
+          }, 120);
+        }
+      }
+
+      function hideTooltip() {
+        clearTimeout(tooltipTimer);
+        tooltipTarget = null;
+        appTooltip.classList.remove("visible");
+      }
+
+      function refreshTooltipFor(target) {
+        if (tooltipTarget === target && appTooltip.classList.contains("visible")) {
+          positionTooltip(target);
+        }
+      }
+
+      document.addEventListener("pointerover", (e) => {
+        const target = e.target.closest("[data-tooltip]");
+        if (!target) {
+          if (tooltipTarget) hideTooltip();
+          return;
+        }
+        if (target !== tooltipTarget) {
+          showTooltip(target, false);
+        }
+      });
+
+      document.addEventListener("pointerout", (e) => {
+        if (!tooltipTarget) return;
+        const related = e.relatedTarget;
+        if (!related || !tooltipTarget.contains(related)) {
+          const next = related && related.closest ? related.closest("[data-tooltip]") : null;
+          if (!next) hideTooltip();
+        }
+      });
+
+      document.addEventListener("focusin", (e) => {
+        const target = e.target.closest("[data-tooltip]");
+        if (target) showTooltip(target, true);
+      });
+
+      document.addEventListener("focusout", () => {
+        hideTooltip();
+      });
+
+      document.addEventListener("pointerdown", (e) => {
+        if (!e.target.closest("button")) hideTooltip();
+      });
+
+      document.addEventListener("scroll", () => {
+        if (tooltipTarget) hideTooltip();
+      }, true);
+
+      renderAll();
+    })();
+  </script>
+</body>
+</html>
