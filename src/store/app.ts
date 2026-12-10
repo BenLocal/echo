@@ -71,6 +71,7 @@ export const interimStartMs = signal<number>(0);
 
 // Playback signals
 export const isPlaying = signal<boolean>(false);
+export const isScrubbing = signal<boolean>(false);
 export const playbackSessionId = signal<string | null>(null);
 export const currentMs = signal<number>(0);
 export const playbackRate = signal<number>(1.0);
@@ -458,35 +459,75 @@ export async function renameActiveSession(newTitle: string) {
   }
 }
 
-export async function deleteSessionById(sessionId: string) {
-  const ok = await EchoNative.deleteSession(sessionId);
-  if (!ok) return;
-  sessions.update((list) => list.filter((s) => s.id !== sessionId));
-  if (activeSessionId() === sessionId) {
-    const next = sessions()[0];
-    if (next) await selectSession(next.id);
-    else {
-      activeSessionId.set(null);
-      segments.set([]);
-      waveformBars.set(new Array(136).fill(0.12));
+export async function deleteSegmentById(segId: number) {
+  try {
+    const removed = segments().find((s) => s.id === segId);
+    const ok = await EchoNative.deleteSegment(segId);
+    if (!ok) return;
+
+    segments.update((list) => list.filter((s) => s.id !== segId));
+    if (removed) {
+      sessions.update((list) =>
+        list.map((s) =>
+          s.id === removed.sessionId
+            ? {
+                ...s,
+                segmentCount: Math.max(0, s.segmentCount - 1),
+                bookmarkCount: removed.isBookmarked
+                  ? Math.max(0, s.bookmarkCount - 1)
+                  : s.bookmarkCount,
+              }
+            : s,
+        ),
+      );
     }
+    await refreshStorageAndModels();
+    showToast("已删除录音片段");
+  } catch (err) {
+    showToast(`删除片段失败: ${(err as Error).message}`);
   }
-  await refreshStorageAndModels();
-  showToast("已删除会话");
 }
+
+export async function deleteSessionById(sessionId: string) {
+  try {
+    const ok = await EchoNative.deleteSession(sessionId);
+    if (!ok) return;
+    sessions.update((list) => list.filter((s) => s.id !== sessionId));
+    if (activeSessionId() === sessionId) {
+      const next = sessions()[0];
+      if (next) await selectSession(next.id);
+      else {
+        activeSessionId.set(null);
+        segments.set([]);
+        waveformBars.set(new Array(136).fill(0.12));
+      }
+    }
+    await refreshStorageAndModels();
+    showToast("已删除会话");
+  } catch (err) {
+    showToast(`删除会话失败: ${(err as Error).message}`);
+  }
+}
+
+let seekSeq = 0;
 
 export async function seekAndPlay(ms: number) {
   const sess = activeSession();
   if (!sess) return;
+  const seq = ++seekSeq;
   const clamped = Math.max(0, Math.min(Math.max(sess.durationMs, 1000), Math.round(ms)));
   currentMs.set(clamped);
   playbackSessionId.set(sess.id);
   try {
     await EchoNative.playSegment(sess.id, clamped, playbackRate());
-    isPlaying.set(true);
+    if (seq === seekSeq) {
+      isPlaying.set(true);
+    }
   } catch (err) {
-    isPlaying.set(false);
-    showToast(`播放失败: ${(err as Error).message}`);
+    if (seq === seekSeq) {
+      isPlaying.set(false);
+      showToast(`播放失败: ${(err as Error).message}`);
+    }
   }
 }
 
@@ -812,6 +853,7 @@ export async function initApp(): Promise<void> {
       }),
       await EchoNative.on("playback_progress", (raw) => {
         try {
+          if (isScrubbing()) return;
           const ev = JSON.parse(raw) as {
             sessionId: string;
             currentMs: number;

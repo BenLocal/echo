@@ -4,6 +4,7 @@ import {
   colors,
   currentMs,
   formatTime,
+  isScrubbing,
   segments,
   seekAndPlay,
   waveformBars,
@@ -12,23 +13,30 @@ import {
 export function Waveform() {
   const widthSig = signal(640);
   const hoverRatio = signal<number | null>(null);
+  const dragging = signal(false);
+  const dragRatio = signal<number | null>(null);
 
   const ratioFromX = (x: number): number => {
     const w = Math.max(widthSig(), 1);
     return Math.min(1, Math.max(0, x / w));
   };
 
-  const seekFromX = (x: number) => {
+  const previewAtRatio = (ratio: number) => {
     const sess = activeSession();
     if (!sess) return;
     const dur = Math.max(sess.durationMs, 1000);
-    const ratio = ratioFromX(x);
-    hoverRatio.set(ratio);
+    currentMs.set(Math.round(ratio * dur));
+  };
+
+  const commitRatio = (ratio: number) => {
+    const sess = activeSession();
+    if (!sess) return;
+    const dur = Math.max(sess.durationMs, 1000);
     void seekAndPlay(Math.round(ratio * dur));
   };
 
   const hoverTimeText = () => {
-    const r = hoverRatio();
+    const r = dragRatio() ?? hoverRatio();
     const sess = activeSession();
     if (r === null || !sess) return "00:00";
     const dur = Math.max(sess.durationMs, 1000);
@@ -36,7 +44,7 @@ export function Waveform() {
   };
 
   const hoverLeft = () => {
-    const r = hoverRatio() ?? 0;
+    const r = dragRatio() ?? hoverRatio() ?? 0;
     const w = widthSig();
     return Math.min(Math.max(r * w - 22, 4), Math.max(w - 48, 4));
   };
@@ -47,22 +55,43 @@ export function Waveform() {
       onLayout={(e) => {
         if (e.bounds.size.width > 0) widthSig.set(e.bounds.size.width);
       }}
-      onPress={(e) => seekFromX(e.position.x)}
+      onPressDown={(e) => {
+        const r = ratioFromX(e.position.x);
+        dragging.set(true);
+        isScrubbing.set(true);
+        dragRatio.set(r);
+        hoverRatio.set(r);
+        previewAtRatio(r);
+      }}
       onMouseMove={(e) => {
         const r = ratioFromX(e.position.x);
         hoverRatio.set(r);
-        if (e.pressedButton === "left") {
-          const sess = activeSession();
-          if (sess) {
-            const dur = Math.max(sess.durationMs, 1000);
-            currentMs.set(Math.round(r * dur));
+        if (dragging() && e.pressedButton === "left") {
+          dragRatio.set(r);
+          previewAtRatio(r);
+        }
+      }}
+      onPressUp={(e) => {
+        if (!dragging()) return;
+        const r = ratioFromX(e.position.x);
+        dragging.set(false);
+        isScrubbing.set(false);
+        dragRatio.set(null);
+        hoverRatio.set(r);
+        commitRatio(r);
+      }}
+      onMouseLeave={() => {
+        hoverRatio.set(null);
+        if (dragging()) {
+          const r = dragRatio();
+          dragging.set(false);
+          isScrubbing.set(false);
+          dragRatio.set(null);
+          if (r !== null) {
+            commitRatio(r);
           }
         }
       }}
-      onMouseUp={(e) => {
-        if (e.button === "left") seekFromX(e.position.x);
-      }}
-      onMouseLeave={() => hoverRatio.set(null)}
       style={{
         position: "relative",
         height: 64,
@@ -82,7 +111,7 @@ export function Waveform() {
           const segList = segments();
           const dur = Math.max(sess?.durationMs ?? 1000, 1000);
           const playRatio = Math.min(1, Math.max(0, currentMs() / dur));
-          const hov = hoverRatio();
+          const hov = dragRatio() ?? hoverRatio();
 
           cx.clearRect(0, 0, width, height);
 
@@ -127,7 +156,7 @@ export function Waveform() {
         }}
       />
 
-      <If when={hoverRatio() !== null}>
+      <If when={(dragRatio() ?? hoverRatio()) !== null}>
         {() => (
           <View
             style={{
@@ -143,10 +172,7 @@ export function Waveform() {
               borderColor: colors().border,
             }}
           >
-            <Text
-              class="tabular-nums"
-              style={{ fontSize: 10, color: colors().fg }}
-            >
+            <Text class="tabular-nums" style={{ fontSize: 10, color: colors().fg }}>
               {hoverTimeText()}
             </Text>
           </View>

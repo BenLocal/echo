@@ -83,34 +83,35 @@ export function CaptionHudContent() {
   const isPaused = () => recState() === "paused";
   const fontSize = () => HUD_FONT_SIZES[hudSize()];
 
+  const statusHint = () => {
+    if (isPaused()) return "已暂停";
+    if (isRec()) return "监听中";
+    return "待机";
+  };
+
   const prevText = () => {
     const list = segments();
     if (!isActive()) {
-      return list.length >= 2
-        ? list[list.length - 2].text
-        : "点击「录音」后，这里会实时显示语音转写字幕。";
+      return list.length >= 2 ? list[list.length - 2].text : "";
     }
     if (recSessionId() === activeSessionId() && list.length > 0) {
       return list[list.length - 1].text;
     }
-    return "麦克风已就绪，正在监听语音输入...";
+    return "";
   };
 
   const currText = () => {
     const list = segments();
     if (!isActive()) {
-      return list.length >= 1
-        ? list[list.length - 1].text
-        : "当前处于待机状态，点击历史字幕可直接定位回放。";
+      return list.length >= 1 ? list[list.length - 1].text : "";
     }
-    if (interimText()) return interimText();
-    return isPaused() ? "已暂停" : "正在识别...";
+    return interimText();
   };
 
   const currIsPending = () => isActive() && Boolean(interimText());
   const currColor = () => {
     if (!isActive()) {
-      return segments().length >= 1 ? effectiveFinalColor() : colors().muted;
+      return effectiveFinalColor();
     }
     return currIsPending() ? effectivePendingColor() : colors().muted;
   };
@@ -183,6 +184,8 @@ export function CaptionHudContent() {
               }}
             </Each>
           </View>
+
+          <Text style={{ fontSize: 10.5, color: colors().muted }}>{statusHint()}</Text>
 
           <If when={isActive()}>
             {() => (
@@ -285,44 +288,52 @@ export function CaptionHudContent() {
           gap: 4,
         }}
       >
-        <Text
-          testID="hud-prev-line"
-          style={{
-            numberOfLines: 1,
-            textOverflow: "ellipsis",
-            fontSize: fontSize(),
-            lineHeight: fontSize() * 1.45,
-            color: effectiveFinalColor(),
-            opacity: 0.72,
-          }}
-        >
-          {prevText()}
-        </Text>
+        <If when={Boolean(prevText())}>
+          {() => (
+            <Text
+              testID="hud-prev-line"
+              style={{
+                numberOfLines: 1,
+                textOverflow: "ellipsis",
+                fontSize: fontSize(),
+                lineHeight: fontSize() * 1.45,
+                color: effectiveFinalColor(),
+                opacity: 0.72,
+              }}
+            >
+              {prevText()}
+            </Text>
+          )}
+        </If>
 
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-            paddingLeft: currIsPending() ? 8 : 0,
-            borderLeftWidth: currIsPending() ? 2 : 0,
-            borderColor: effectivePendingColor(),
-          }}
-        >
-          <Text
-            testID="hud-current-line"
-            style={{
-              flex: 1,
-              numberOfLines: 1,
-              textOverflow: "ellipsis",
-              fontSize: fontSize(),
-              lineHeight: fontSize() * 1.45,
-              color: currColor(),
-            }}
-          >
-            {currText()}
-          </Text>
-        </View>
+        <If when={Boolean(currText())}>
+          {() => (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+                paddingLeft: currIsPending() ? 8 : 0,
+                borderLeftWidth: currIsPending() ? 2 : 0,
+                borderColor: effectivePendingColor(),
+              }}
+            >
+              <Text
+                testID="hud-current-line"
+                style={{
+                  flex: 1,
+                  numberOfLines: 1,
+                  textOverflow: "ellipsis",
+                  fontSize: fontSize(),
+                  lineHeight: fontSize() * 1.45,
+                  color: currColor(),
+                }}
+              >
+                {currText()}
+              </Text>
+            </View>
+          )}
+        </If>
       </View>
     </View>
   );

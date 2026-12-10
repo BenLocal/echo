@@ -13,6 +13,7 @@ import {
   currentMs,
   currentPlayingSegmentId,
   cyclePlaybackRate,
+  deleteSegmentById,
   deleteSessionById,
   effectivePendingColor,
   formatDateGroup,
@@ -409,87 +410,118 @@ function Sidebar() {
                     const isLive = () => recSessionId() === sess().id && recState() !== "idle";
                     const snippet = () => hitMap().get(sess().id);
                     return (
-                      <Button
-                        testID={`session-item-${sess().id}`}
-                        onPress={() => void selectSession(sess().id)}
+                      <View
                         style={{
-                          paddingHorizontal: 9,
-                          paddingVertical: 8,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 4,
                           borderRadius: 6,
-                          gap: 3,
                           backgroundColor: selected() ? colors().surfaceActive : "transparent",
                           borderWidth: 1,
                           borderColor: selected() ? colors().border : "transparent",
                         }}
-                        hoverStyle={{
-                          backgroundColor: selected()
-                            ? colors().surfaceActive
-                            : colors().surfaceHover,
-                        }}
                       >
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                          <If when={isLive()}>
-                            {() => (
-                              <View
-                                style={{
-                                  width: 6,
-                                  height: 6,
-                                  borderRadius: 999,
-                                  backgroundColor: colors().rec,
-                                }}
-                              />
-                            )}
-                          </If>
-                          <Text
-                            style={{
-                              flex: 1,
-                              numberOfLines: 1,
-                              textOverflow: "ellipsis",
-                              fontSize: 12.5,
-                              fontWeight: selected() ? "500" : "400",
-                              color: selected() ? colors().fg : colors().fgSecondary,
-                            }}
-                          >
-                            {sess().title}
-                          </Text>
-                        </View>
-                        <View
+                        <Button
+                          testID={`session-item-${sess().id}`}
+                          onPress={() => void selectSession(sess().id)}
                           style={{
-                            flexDirection: "row",
-                            alignItems: "center",
-                            justifyContent: "space-between",
+                            flex: 1,
+                            paddingHorizontal: 9,
+                            paddingVertical: 8,
+                            borderRadius: 6,
+                            gap: 3,
+                            backgroundColor: "transparent",
+                          }}
+                          hoverStyle={{
+                            backgroundColor: selected()
+                              ? colors().surfaceActive
+                              : colors().surfaceHover,
                           }}
                         >
-                          <Text style={{ fontSize: 11, color: colors().muted }} class="font-mono">
-                            {formatTime(sess().durationMs, false)} · {sess().segmentCount} 句
-                          </Text>
-                          <If when={sess().bookmarkCount > 0}>
-                            {() => (
-                              <SvgIcon
-                                name="bookmark"
-                                size={11}
-                                color={() => colors().bookmark}
-                                filled
-                              />
-                            )}
-                          </If>
-                        </View>
-                        <If when={Boolean(snippet())}>
-                          {() => (
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                            <If when={isLive()}>
+                              {() => (
+                                <View
+                                  style={{
+                                    width: 6,
+                                    height: 6,
+                                    borderRadius: 999,
+                                    backgroundColor: colors().rec,
+                                  }}
+                                />
+                              )}
+                            </If>
                             <Text
                               style={{
-                                numberOfLines: 2,
+                                flex: 1,
+                                numberOfLines: 1,
                                 textOverflow: "ellipsis",
-                                fontSize: 11,
-                                color: colors().muted,
-                                marginTop: 2,
+                                fontSize: 12.5,
+                                fontWeight: selected() ? "500" : "400",
+                                color: selected() ? colors().fg : colors().fgSecondary,
                               }}
                             >
-                              {snippet() ?? ""}
+                              {sess().title}
                             </Text>
+                          </View>
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                            }}
+                          >
+                            <Text style={{ fontSize: 11, color: colors().muted }} class="font-mono">
+                              {formatTime(sess().durationMs, false)} · {sess().segmentCount} 句
+                            </Text>
+                            <If when={sess().bookmarkCount > 0}>
+                              {() => (
+                                <SvgIcon
+                                  name="bookmark"
+                                  size={11}
+                                  color={() => colors().bookmark}
+                                  filled
+                                />
+                              )}
+                            </If>
+                          </View>
+                          <If when={Boolean(snippet())}>
+                            {() => (
+                              <Text
+                                style={{
+                                  numberOfLines: 2,
+                                  textOverflow: "ellipsis",
+                                  fontSize: 11,
+                                  color: colors().muted,
+                                  marginTop: 2,
+                                }}
+                              >
+                                {snippet() ?? ""}
+                              </Text>
+                            )}
+                          </If>
+                        </Button>
+                        <If when={!isLive()}>
+                          {() => (
+                            <Button
+                              testID={`session-delete-${sess().id}`}
+                              accessibilityLabel="删除会话"
+                              onPress={() => void deleteSessionById(sess().id)}
+                              style={{
+                                width: 24,
+                                height: 24,
+                                marginRight: 6,
+                                borderRadius: 5,
+                                alignItems: "center",
+                                justifyContent: "center",
+                              }}
+                              hoverStyle={{ backgroundColor: colors().recSoft }}
+                            >
+                              <SvgIcon name="trash" size={12} color={() => colors().mutedDim} />
+                            </Button>
                           )}
                         </If>
-                      </Button>
+                      </View>
                     );
                   }}
                 </Each>
@@ -612,28 +644,46 @@ function SegmentRow(props: { seg: () => SegmentDto }) {
         />
       </View>
 
-      {/* Row Bookmark Action */}
-      <Button
-        testID={`segment-bookmark-${props.seg().id}`}
-        accessibilityLabel="切换书签"
-        onPress={() => void toggleSegmentBookmark(props.seg().id)}
-        style={{
-          width: 26,
-          height: 26,
-          borderRadius: 5,
-          alignItems: "center",
-          justifyContent: "center",
-          backgroundColor: bookmarked() ? colors().bookmarkSoft : "transparent",
-        }}
-        hoverStyle={{ backgroundColor: colors().surfaceHover }}
-      >
-        <SvgIcon
-          name="bookmark"
-          size={13}
-          color={() => (bookmarked() ? colors().bookmark : colors().mutedDim)}
-          filled={bookmarked()}
-        />
-      </Button>
+      {/* Row Bookmark & Delete Actions */}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+        <Button
+          testID={`segment-bookmark-${props.seg().id}`}
+          accessibilityLabel="切换书签"
+          onPress={() => void toggleSegmentBookmark(props.seg().id)}
+          style={{
+            width: 26,
+            height: 26,
+            borderRadius: 5,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: bookmarked() ? colors().bookmarkSoft : "transparent",
+          }}
+          hoverStyle={{ backgroundColor: colors().surfaceHover }}
+        >
+          <SvgIcon
+            name="bookmark"
+            size={13}
+            color={() => (bookmarked() ? colors().bookmark : colors().mutedDim)}
+            filled={bookmarked()}
+          />
+        </Button>
+
+        <Button
+          testID={`segment-delete-${props.seg().id}`}
+          accessibilityLabel="删除录音片段"
+          onPress={() => void deleteSegmentById(props.seg().id)}
+          style={{
+            width: 26,
+            height: 26,
+            borderRadius: 5,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+          hoverStyle={{ backgroundColor: colors().recSoft }}
+        >
+          <SvgIcon name="trash" size={13} color={() => colors().mutedDim} />
+        </Button>
+      </View>
     </View>
   );
 }

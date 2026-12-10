@@ -1,7 +1,14 @@
-import { computed, effect, keymap, mount } from "nsh";
+import { Image, computed, effect, keymap, mount, signal } from "nsh";
 import { Application, GlobalShortcut, Menu, Tray, Window } from "nsh/desktop";
 import traySvg from "../assets/tray.svg";
-import { buildTrayTitle, quantizeVolume, trayIconForBucket } from "./components/trayMeter";
+import {
+  ALL_TRAY_METER_ICONS,
+  buildTrayTitle,
+  quantizeVolumeWithHysteresis,
+  smoothVolume,
+  trayIconForBucket,
+  type TrayIconMode,
+} from "./components/trayMeter";
 import {
   activeSession,
   audioLevel,
@@ -73,7 +80,21 @@ export default function App() {
     mainWindowOpen.set(true);
   });
 
+  let smoothedLevel = 0;
+  let lastBucketAt = 0;
+  let pendingBucket: number | null = null;
+  let bucketTimer: ReturnType<typeof setTimeout> | undefined;
+  const MIN_TRAY_ICON_INTERVAL_MS = 160;
+
+  if (typeof Image?.prefetch === "function") {
+    for (const uri of ALL_TRAY_METER_ICONS) {
+      void Image.prefetch(uri).catch(() => {});
+    }
+  }
+
   const offQuit = Application.on("quit", async () => {
+    clearTimeout(bucketTimer);
+    bucketTimer = undefined;
     if (recState() !== "idle") {
       await stopRecording();
     }
@@ -101,22 +122,75 @@ export default function App() {
     void bookmarkLatest();
   });
 
-  const trayVolumeBucket = computed(() => {
-    const lv =
-      recState() === "recording"
-        ? audioLevel()
-        : audioTestActive()
-          ? audioTestLevel()
-          : 0;
-    return quantizeVolume(lv);
+  const recElapsedText = computed(() => formatTime(recElapsedMs(), false));
+  const trayVolumeBucket = signal(0);
+
+  effect(() => {
+    const isRecording = recState() === "recording";
+    const testing = audioTestActive();
+    const active = isRecording || testing;
+    const rawLevel = isRecording ? audioLevel() : testing ? audioTestLevel() : 0;
+
+    if (!active) {
+      clearTimeout(bucketTimer);
+      bucketTimer = undefined;
+      pendingBucket = null;
+      smoothedLevel = 0;
+      if (trayVolumeBucket() !== 0) {
+        trayVolumeBucket.set(0);
+      }
+      return;
+    }
+
+    smoothedLevel = smoothVolume(smoothedLevel, rawLevel);
+    const nextBucket = quantizeVolumeWithHysteresis(smoothedLevel, trayVolumeBucket());
+    if (nextBucket === trayVolumeBucket() && pendingBucket === null) {
+      return;
+    }
+
+    const now = Date.now();
+    const waitMs = MIN_TRAY_ICON_INTERVAL_MS - (now - lastBucketAt);
+    if (waitMs <= 0) {
+      clearTimeout(bucketTimer);
+      bucketTimer = undefined;
+      pendingBucket = null;
+      lastBucketAt = now;
+      trayVolumeBucket.set(nextBucket);
+    } else {
+      pendingBucket = nextBucket;
+      if (!bucketTimer) {
+        bucketTimer = setTimeout(() => {
+          bucketTimer = undefined;
+          const b = pendingBucket;
+          pendingBucket = null;
+          if (b !== null) {
+            lastBucketAt = Date.now();
+            trayVolumeBucket.set(b);
+          }
+        }, waitMs);
+      }
+    }
   });
+
+  let lastTrayKey = "";
 
   effect(() => {
     const state = recState();
     const isActive = state !== "idle";
-    const elapsed = formatTime(recElapsedMs(), false);
+    const elapsed = recElapsedText();
     const bucket = trayVolumeBucket();
     const testing = audioTestActive();
+    const hud = hudVisible();
+    const winOpen = mainWindowOpen();
+    const curTheme = theme();
+    const trayMode: TrayIconMode =
+      state === "recording" ? "recording" : testing ? "testing" : "idle";
+    const trayKey = `${state}|${elapsed}|${bucket}|${testing}|${hud}|${winOpen}|${curTheme}`;
+    if (trayKey === lastTrayKey) {
+      return;
+    }
+    lastTrayKey = trayKey;
+
     const statusLabel =
       state === "recording"
         ? `正在录音 · ${elapsed}`
@@ -127,7 +201,7 @@ export default function App() {
             : "待机中";
 
     Tray.set({
-      icon: trayIconForBucket(bucket, traySvg),
+      icon: trayIconForBucket(bucket, traySvg, trayMode),
       tooltip:
         state === "recording"
           ? `Echo — 录音中 ${elapsed}`
@@ -139,8 +213,6 @@ export default function App() {
       title: buildTrayTitle({
         recState: state,
         elapsedText: elapsed,
-        audioTestActive: testing,
-        bucket,
       }),
       onClick: () => {
         mainWindowOpen.set(true);
@@ -171,16 +243,16 @@ export default function App() {
         },
         { type: "separator" },
         {
-          label: hudVisible() ? "隐藏悬浮字幕" : "显示悬浮字幕",
-          checked: hudVisible(),
-          onSelect: () => hudVisible.set(!hudVisible()),
+          label: hud ? "隐藏悬浮字幕" : "显示悬浮字幕",
+          checked: hud,
+          onSelect: () => hudVisible.set(!hud),
         },
         {
-          label: mainWindowOpen() ? "隐藏主窗口" : "显示主窗口",
-          onSelect: () => mainWindowOpen.set(!mainWindowOpen()),
+          label: winOpen ? "隐藏主窗口" : "显示主窗口",
+          onSelect: () => mainWindowOpen.set(!winOpen),
         },
         {
-          label: theme() === "dark" ? "切换到浅色主题" : "切换到暗黑主题",
+          label: curTheme === "dark" ? "切换到浅色主题" : "切换到暗黑主题",
           onSelect: () => toggleTheme(),
         },
         {
