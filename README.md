@@ -1,1 +1,101 @@
-# echo
+# Echo
+
+桌面端实时语音转写与音频回放工作台，基于 NSH（Native Shell v0.9.0）与 Rust 原生模块构建，支持 macOS 与 Linux。
+
+## 功能概览
+
+- **悬浮实时字幕条（Caption HUD）**：支持始终置顶、跨工作区显示、实时音频电平表、S/M/L 字号切换、透明/实色背景切换，以及已确定/待确定字幕分色预览与自定义配色。
+- **单场单文件录音与崩溃恢复**：通过 `cpal` 采集系统音频或麦克风，统一重采样为 16 kHz 单声道并实时写入 `.pcm.part`；结束时封装为单个 `.flac`（或 `.wav`）音频文件。若应用意外退出，下次启动会自动将未封口文件恢复并补写 `recovered` 会话。
+- **实时转写引擎**：内建基于能量与静音阈值的本地 VAD 分段引擎，并预留 SenseVoice Small / Paraformer Streaming 本地模型检测；云端模式支持 FunASR 与 Deepgram Nova-2 WebSocket 流式协议。
+- **波形回放与精确跳转**：由 `symphonia` 计算 136 柱形波形并支持毫秒级定位（`SeekMode::Accurate`）、点击/拖拽波形条跳转、点击字幕时间戳跳转、快进/快退 5 秒与倍速播放。
+- **全文检索与书签整理**：使用 SQLite WAL 与 FTS5 `trigram` 索引对历史转写内容全文检索（少于 3 个字符自动回退至 `LIKE` 匹配），支持按句打书签、只看书签过滤、内联重命名与关键词高亮。
+- **多格式导出与系统托盘**：支持导出 Markdown、SRT 字幕、纯文本并复制到剪贴板或保存到本地；支持暗黑/浅色主题、系统菜单栏托盘常驻与全局快捷键。
+
+## 技术架构
+
+```text
+echo/
+├── nsh.json                    # 应用清单、macOS 权限描述与原生依赖配置
+├── theme.json                  # 暗黑/浅色语义主题变量
+├── Makefile                    # 限并发构建、测试与打包入口（默认 JOBS=2）
+├── assets/                     # 应用图标与 monochrome 托盘 SVG
+├── docs/
+│   ├── SPEC.md                 # 产品与技术规格说明
+│   └── ui-prototype.html       # 界面设计原型
+├── src/                        # TSX 界面层（NSH QuickJS + 原生渲染）
+│   ├── App.tsx                 # 主窗口、悬浮窗、托盘、应用菜单与全局快捷键
+│   ├── App.test.tsx            # 无头 UI 与原生集成测试
+│   ├── store/                  # 响应式状态、主题配色与 Native 事件订阅
+│   ├── windows/                # 历史回放工作台、设置页、悬浮字幕窗
+│   └── components/             # 波形 Canvas、导出弹窗、图标与通知提示
+└── ext/echo-native/            # Rust 原生模块（nshm）
+    └── src/
+        ├── db/                 # SQLite WAL + FTS5 trigram 存储层
+        ├── audio/              # cpal 采集、重采样、FLAC/WAV 写入与崩溃恢复
+        ├── asr/                # VAD 分段、本地占位引擎、FunASR/Deepgram WS
+        ├── player/             # symphonia 波形计算、解码与精确跳转回放
+        ├── export/             # MD / SRT / TXT 导出格式化
+        ├── config.rs           # 数据目录解析与 config.json 原子读写
+        └── lib.rs              # NSH Native 桥接接口与单元测试
+```
+
+## 环境要求
+
+- NSH CLI `v0.9.0+`（命令为 `nsh`，默认安装在 `~/.local/bin/nsh`）
+- Rust 工具链（支持 `edition = 2024` 的 `rustc` / `cargo`）
+- macOS 需授予麦克风权限（`NSMicrophoneUsageDescription` 已写入 `nsh.json`）；Linux 建议具备 PipeWire / ALSA 音频环境。
+
+## 开发、测试与打包
+
+仓库根目录提供 `Makefile`，默认限制 Rust 编译并发（`JOBS=2`，即 `CARGO_BUILD_JOBS=2` 与 `RAYON_NUM_THREADS=2`），避免本地编译占满机器资源。如需调整并发数，可在命令中传入 `JOBS=4`。
+
+```bash
+# 查看可用目标
+make help
+
+# 开发运行（启动桌面窗口，TSX 修改支持热重载）
+make dev
+
+# macOS 热重载开发模式（以 EchoDev.app 身份运行，支持直接弹出系统麦克风权限）
+make dev-app
+
+# 静态类型检查与 Rust 模块检查
+make check
+
+# 运行全部测试（Rust 单元测试 + 隔离临时目录的 UI 集成测试）
+make test
+
+# 分别运行 Rust 测试或 UI 测试
+make test-rust
+make test-ui
+
+# 构建产物并打包到 package/<平台>/
+make build
+make package-macos      # 输出到 package/macos/Echo.app
+make package-linux      # 输出到 package/linux/
+make package-windows    # 输出到 package/windows/
+
+# 清理生成产物
+make clean
+```
+
+## 快捷键
+
+| 操作 | 快捷键 | 作用域 |
+|---|---|---|
+| 开始 / 停止录音 | `⌘⇧R`（Linux 为 `Ctrl+Shift+R`） | 全局 |
+| 暂停 / 继续录音 | `⌘⇧P`（Linux 为 `Ctrl+Shift+P`） | 全局 |
+| 当前句打书签 | `⌘⇧B`（Linux 为 `Ctrl+Shift+B`） | 全局 |
+| 搜索会话与字幕 | `⌘K` | 应用内 |
+| 播放 / 暂停音频 | `Space` | 应用内（非输入框焦点时） |
+| 打开设置 | `⌘,` | 应用内 |
+
+## 本地数据存储
+
+所有录音文件、SQLite 数据库（`echo.db`）、配置文件（`config.json`）与离线模型目录默认存放在系统应用数据目录下（macOS 为 `~/Library/Application Support/dev.echo.app`，Linux 为 `~/.local/share/dev.echo.app`）。
+
+开发或测试时可设置环境变量 `ECHO_DATA_DIR` 覆盖数据存储路径，避免污染日常使用数据；`make test-ui` 会自动使用临时目录并在测试结束后清理。
+
+## 许可证
+
+详见 [LICENSE](LICENSE)。
