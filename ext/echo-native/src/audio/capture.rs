@@ -11,7 +11,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use uuid::Uuid;
 
 use crate::asr::cloud::CloudWsAsrEngine;
-use crate::asr::local::LocalVadAsrEngine;
+use crate::asr::local::create_local_asr_engine;
+use crate::asr::worker::AsyncAsrWorker;
 use crate::asr::{AsrEngine, AsrOutput, AsrSink};
 use crate::audio::macos_perm::{
     MicPermission, diagnose_silent_input, ensure_mic_permission, inspect_input_hardware,
@@ -174,7 +175,7 @@ impl RecordingController {
             }
         });
 
-        let mut asr: Box<dyn AsrEngine> = if asr_mode == "cloud" {
+        let inner_asr: Box<dyn AsrEngine> = if asr_mode == "cloud" {
             Box::new(CloudWsAsrEngine::new(
                 cloud_provider,
                 cloud_endpoint,
@@ -182,13 +183,9 @@ impl RecordingController {
                 asr_sink.clone(),
             ))
         } else {
-            Box::new(LocalVadAsrEngine::new(
-                data_dir,
-                &local_model,
-                vad_silence_ms,
-                asr_sink.clone(),
-            ))
+            create_local_asr_engine(data_dir, &local_model, vad_silence_ms, asr_sink.clone())
         };
+        let mut asr: Box<dyn AsrEngine> = Box::new(AsyncAsrWorker::spawn(inner_asr)?);
         asr.start(TARGET_SAMPLE_RATE)?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();

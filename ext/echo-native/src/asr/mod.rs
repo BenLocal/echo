@@ -2,7 +2,10 @@
 
 pub mod cloud;
 pub mod local;
+pub mod paraformer;
+pub mod sensevoice;
 pub mod vad;
+pub mod worker;
 
 use std::sync::Arc;
 

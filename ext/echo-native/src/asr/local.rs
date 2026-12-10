@@ -1,92 +1,243 @@
-//! Local offline VAD-driven ASR engine and local model inventory.
+//! Local ASR model resolution, engine factory, and energy-VAD fallback engine.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::Result;
 use uuid::Uuid;
 
+use crate::asr::paraformer::{ParaformerAssets, ParaformerStreamingEngine};
+use crate::asr::sensevoice::{SenseVoiceAssets, SenseVoiceStreamingEngine};
 use crate::asr::vad::{VadEvent, VoiceActivityDetector};
 use crate::asr::{AsrEngine, AsrOutput, AsrSink};
 use crate::audio::resampler::TARGET_SAMPLE_RATE;
-use crate::audio::writer::write_wav_i16;
 use crate::types::LocalModelDto;
 
-/// Inspects `<data_dir>/models/` and returns status cards for supported local offline models.
+fn model_search_roots(data_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(env_dir) = std::env::var("ECHO_ASR_MODELS_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            roots.push(PathBuf::from(trimmed));
+        }
+    }
+    roots.push(data_dir.join("models"));
+    roots.push(PathBuf::from("third_party/asr-models"));
+    roots
+}
+
+fn find_prefixed_dir(root: &Path, explicit_name: &str, prefix: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let explicit = root.join(explicit_name);
+    if explicit.is_dir() {
+        dirs.push(explicit);
+    }
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(prefix))
+            {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+fn find_silero_vad(sv_dir: &Path, root: &Path) -> Option<PathBuf> {
+    [
+        sv_dir.join("silero_vad.onnx"),
+        root.join("silero_vad.onnx"),
+        sv_dir
+            .parent()
+            .map(|p| p.join("silero_vad.onnx"))
+            .unwrap_or_default(),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+/// Resolves local SenseVoice + Silero VAD assets from `ECHO_ASR_MODELS_DIR`,
+/// `<data_dir>/models/`, or `./third_party/asr-models/`.
+pub fn resolve_sensevoice_assets(data_dir: &Path) -> Option<SenseVoiceAssets> {
+    for root in model_search_roots(data_dir) {
+        for sv_dir in find_prefixed_dir(&root, "sensevoice-small", "sherpa-onnx-sense-voice") {
+            let model = [sv_dir.join("model.int8.onnx"), sv_dir.join("model.onnx")]
+                .into_iter()
+                .find(|p| p.is_file());
+            let tokens = sv_dir.join("tokens.txt");
+            let vad = find_silero_vad(&sv_dir, &root);
+            if let (Some(model), true, Some(silero_vad)) = (model, tokens.is_file(), vad) {
+                return Some(SenseVoiceAssets {
+                    model,
+                    tokens,
+                    silero_vad,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Resolves local Paraformer streaming encoder/decoder/tokens assets.
+pub fn resolve_paraformer_assets(data_dir: &Path) -> Option<ParaformerAssets> {
+    for root in model_search_roots(data_dir) {
+        for pf_dir in find_prefixed_dir(
+            &root,
+            "paraformer-streaming",
+            "sherpa-onnx-streaming-paraformer",
+        ) {
+            let tokens = pf_dir.join("tokens.txt");
+            if !tokens.is_file() {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&pf_dir) else {
+                continue;
+            };
+            let mut encoder = None;
+            let mut decoder = None;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !name.ends_with(".onnx") {
+                    continue;
+                }
+                if name.starts_with("encoder") {
+                    if encoder.is_none() || name.contains("int8") {
+                        encoder = Some(path);
+                    }
+                } else if name.starts_with("decoder")
+                    && (decoder.is_none() || name.contains("int8"))
+                {
+                    decoder = Some(path);
+                }
+            }
+            if let (Some(encoder), Some(decoder)) = (encoder, decoder) {
+                return Some(ParaformerAssets {
+                    encoder,
+                    decoder,
+                    tokens,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Inspects `<data_dir>/models/` (and `ECHO_ASR_MODELS_DIR`) and returns status cards
+/// for supported local models.
 pub fn list_local_models(data_dir: &Path, active_model: &str) -> Vec<LocalModelDto> {
     let models_dir = data_dir.join("models");
-    let sv_dir = models_dir.join("sensevoice-small");
-    let pf_dir = models_dir.join("paraformer-streaming");
+    let sv_assets = resolve_sensevoice_assets(data_dir);
+    let pf_assets = resolve_paraformer_assets(data_dir);
 
-    let sv_ready = has_onnx_weights(&sv_dir);
-    let pf_ready = has_onnx_weights(&pf_dir);
+    let sv_path = sv_assets
+        .as_ref()
+        .and_then(|a| a.model.parent())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| {
+            models_dir
+                .join("sensevoice-small")
+                .to_string_lossy()
+                .into_owned()
+        });
+    let pf_path = pf_assets
+        .as_ref()
+        .and_then(|a| a.encoder.parent())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| {
+            models_dir
+                .join("paraformer-streaming")
+                .to_string_lossy()
+                .into_owned()
+        });
 
     vec![
         LocalModelDto {
             id: "sensevoice".to_owned(),
             name: "SenseVoice Small".to_owned(),
-            description: "中英混合低延迟识别 / 228 MB".to_owned(),
+            description: "离线模型实时纠错 · 内置标点 (Silero VAD + SenseVoice)".to_owned(),
             size_label: "228 MB".to_owned(),
-            downloaded: sv_ready,
+            downloaded: sv_assets.is_some(),
             active: active_model == "sensevoice",
-            path: sv_dir.to_string_lossy().into_owned(),
+            path: sv_path,
         },
         LocalModelDto {
             id: "paraformer".to_owned(),
             name: "Paraformer Streaming".to_owned(),
-            description: "中文流式连续转写 / 195 MB".to_owned(),
+            description: "原生流式连续转写 · 低延迟无额外标点模型".to_owned(),
             size_label: "195 MB".to_owned(),
-            downloaded: pf_ready,
+            downloaded: pf_assets.is_some(),
             active: active_model == "paraformer",
-            path: pf_dir.to_string_lossy().into_owned(),
+            path: pf_path,
         },
     ]
 }
 
-fn has_onnx_weights(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries
-        .flatten()
-        .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("onnx"))
+/// Creates the best available local ASR engine for `model_id`:
+/// - `sensevoice`: Silero VAD + offline SenseVoice re-decode streaming with revision + built-in ITN punctuation
+/// - `paraformer`: native sherpa-onnx `OnlineRecognizer` streaming without CT-Transformer punctuation
+/// - Fallback: lightweight energy-VAD placeholder when local ONNX assets are absent
+pub fn create_local_asr_engine(
+    data_dir: &Path,
+    model_id: &str,
+    vad_silence_ms: u32,
+    sink: AsrSink,
+) -> Box<dyn AsrEngine> {
+    if model_id == "paraformer" {
+        if let Some(assets) = resolve_paraformer_assets(data_dir) {
+            match ParaformerStreamingEngine::new(assets, vad_silence_ms, sink.clone()) {
+                Ok(engine) => {
+                    log::info!("ASR: using Paraformer native streaming engine");
+                    return Box::new(engine);
+                }
+                Err(e) => {
+                    log::warn!("ASR: Paraformer init failed, falling back to VAD: {e:#}");
+                }
+            }
+        }
+    } else if let Some(assets) = resolve_sensevoice_assets(data_dir) {
+        match SenseVoiceStreamingEngine::new(assets, vad_silence_ms, sink.clone()) {
+            Ok(engine) => {
+                log::info!("ASR: using SenseVoice real-time streaming-with-correction engine");
+                return Box::new(engine);
+            }
+            Err(e) => {
+                log::warn!("ASR: SenseVoice init failed, falling back to VAD: {e:#}");
+            }
+        }
+    }
+
+    log::info!("ASR: local models unavailable for {model_id}, using energy VAD fallback");
+    Box::new(LocalVadAsrEngine::new(
+        data_dir,
+        model_id,
+        vad_silence_ms,
+        sink,
+    ))
 }
 
-/// Local VAD-segmented ASR engine.
-///
-/// When local sherpa-onnx weights + `sherpa-onnx-offline` binary are present in `<data_dir>/models/`,
-/// dispatches each VAD-segmented utterance for offline transcription; otherwise performs real-time
-/// VAD speech segmentation with interim/final state transitions so audio recording, HUD telemetry,
-/// and timestamped segment indexing operate cleanly without external dependencies.
+/// Lightweight energy-VAD fallback engine used when local sherpa-onnx model weights are absent.
 pub struct LocalVadAsrEngine {
     vad: VoiceActivityDetector,
-    model_dir: PathBuf,
     model_id: String,
-    sample_rate: u32,
     sink: AsrSink,
     current_utterance_id: Option<String>,
-    utterance_pcm: Vec<f32>,
-    utterance_start_ms: i64,
     last_interim_ms: i64,
 }
 
 impl LocalVadAsrEngine {
-    /// Creates a new local VAD + optional sherpa-onnx ASR engine.
-    pub fn new(data_dir: &Path, model_id: &str, vad_silence_ms: u32, sink: AsrSink) -> Self {
-        let sub = if model_id == "paraformer" {
-            "paraformer-streaming"
-        } else {
-            "sensevoice-small"
-        };
+    /// Creates a new lightweight VAD fallback engine.
+    pub fn new(_data_dir: &Path, model_id: &str, vad_silence_ms: u32, sink: AsrSink) -> Self {
         Self {
             vad: VoiceActivityDetector::new(TARGET_SAMPLE_RATE, vad_silence_ms),
-            model_dir: data_dir.join("models").join(sub),
             model_id: model_id.to_owned(),
-            sample_rate: TARGET_SAMPLE_RATE,
             sink,
             current_utterance_id: None,
-            utterance_pcm: Vec::new(),
-            utterance_start_ms: 0,
             last_interim_ms: 0,
         }
     }
@@ -96,11 +247,8 @@ impl LocalVadAsrEngine {
             .current_utterance_id
             .take()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let pcm = std::mem::take(&mut self.utterance_pcm);
         let duration_s = ((end_ms - start_ms).max(100) as f64) / 1000.0;
-        let text = self
-            .try_sherpa_cli(&pcm)
-            .unwrap_or_else(|| format!("[语音片段 {duration_s:.1}s · {}]", self.model_id));
+        let text = format!("[语音片段 {duration_s:.1}s · {}]", self.model_id);
 
         (self.sink)(AsrOutput::Final {
             utterance_id: id,
@@ -109,69 +257,20 @@ impl LocalVadAsrEngine {
             end_ms,
         });
     }
-
-    fn try_sherpa_cli(&self, samples: &[f32]) -> Option<String> {
-        if !has_onnx_weights(&self.model_dir) || samples.is_empty() {
-            return None;
-        }
-        let tokens = self.model_dir.join("tokens.txt");
-        let model = std::fs::read_dir(&self.model_dir)
-            .ok()?
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("onnx"))?;
-        if !tokens.exists() {
-            return None;
-        }
-
-        let tmp_wav = std::env::temp_dir().join(format!("echo-asr-{}.wav", Uuid::new_v4()));
-        let mut i16_buf = Vec::with_capacity(samples.len());
-        crate::audio::resampler::f32_to_i16(samples, &mut i16_buf);
-        write_wav_i16(&tmp_wav, &i16_buf, self.sample_rate).ok()?;
-
-        let output = Command::new("sherpa-onnx-offline")
-            .arg(format!("--tokens={}", tokens.display()))
-            .arg(format!("--sense-voice-model={}", model.display()))
-            .arg(&tmp_wav)
-            .output()
-            .ok();
-        let _ = std::fs::remove_file(&tmp_wav);
-
-        let out = output?;
-        if !out.status.success() {
-            return None;
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        stdout
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty() && !l.starts_with('/'))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-    }
 }
 
 impl AsrEngine for LocalVadAsrEngine {
-    fn start(&mut self, sample_rate: u32) -> Result<()> {
-        self.sample_rate = sample_rate.max(1);
+    fn start(&mut self, _sample_rate: u32) -> Result<()> {
         Ok(())
     }
 
     fn push_pcm(&mut self, pcm_16k_mono: &[f32]) -> Result<()> {
-        if self.current_utterance_id.is_some() {
-            self.utterance_pcm.extend_from_slice(pcm_16k_mono);
-        }
-
         for ev in self.vad.push_pcm(pcm_16k_mono) {
             match ev {
                 VadEvent::SpeechStart { start_ms } => {
                     let id = Uuid::new_v4().to_string();
                     self.current_utterance_id = Some(id.clone());
-                    self.utterance_start_ms = start_ms;
                     self.last_interim_ms = start_ms;
-                    self.utterance_pcm.clear();
-                    self.utterance_pcm.extend_from_slice(pcm_16k_mono);
                     (self.sink)(AsrOutput::Interim {
                         utterance_id: id,
                         text: "正在聆听语音...".to_owned(),
