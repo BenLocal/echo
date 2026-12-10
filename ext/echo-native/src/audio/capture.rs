@@ -1,0 +1,823 @@
+//! Live audio capture via `cpal` (and deterministic simulation mode for tests).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use uuid::Uuid;
+
+use crate::asr::cloud::CloudWsAsrEngine;
+use crate::asr::local::LocalVadAsrEngine;
+use crate::asr::{AsrEngine, AsrOutput, AsrSink};
+use crate::audio::macos_perm::{
+    MicPermission, diagnose_silent_input, ensure_mic_permission, inspect_input_hardware,
+};
+use crate::audio::resampler::{MonoResampler, TARGET_SAMPLE_RATE, f32_to_i16, rms_level};
+use crate::audio::writer::SessionAudioWriter;
+use crate::db::{Database, now_unix_ms};
+use crate::types::{
+    AudioLevelEvent, AudioTestLevelEvent, AudioTestStatusDto, NativeEvent, SessionStateEvent,
+    SessionSummary, StartSessionRequest, TranscriptFinalEvent, TranscriptInterimEvent,
+};
+
+/// Event emitter callback used inside background capture/playback threads.
+pub type EventEmitter = Arc<dyn Fn(NativeEvent) + Send + Sync>;
+
+enum WorkerCmd {
+    Pcm(Vec<f32>),
+    Stop(mpsc::Sender<Result<(String, i64, i64)>>),
+}
+
+struct StreamThread {
+    stop_tx: mpsc::Sender<()>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl StreamThread {
+    fn drop_streams(&mut self) {
+        let _ = self.stop_tx.send(());
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+/// Wrapper owning a live recording session and its input stream thread.
+pub struct RecordingController {
+    pub session_id: String,
+    pub codec: String,
+    paused: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    cmd_tx: mpsc::Sender<WorkerCmd>,
+    worker_join: Option<JoinHandle<()>>,
+    stream_thread: Mutex<Option<StreamThread>>,
+}
+
+impl RecordingController {
+    /// Starts a live or simulated recording session and returns its controller.
+    pub fn start(
+        data_dir: &Path,
+        db: Arc<Database>,
+        emitter: EventEmitter,
+        req: &StartSessionRequest,
+        session_id: String,
+    ) -> Result<Self> {
+        let codec = req.codec.clone().unwrap_or_else(|| "FLAC 16kHz".to_owned());
+        let asr_mode = req.asr_mode.clone().unwrap_or_else(|| "local".to_owned());
+        let local_model = req
+            .local_model
+            .clone()
+            .unwrap_or_else(|| "sensevoice".to_owned());
+        let vad_silence_ms = req.vad_silence_ms.unwrap_or(800);
+        let cloud_provider = req
+            .cloud_provider
+            .clone()
+            .unwrap_or_else(|| "FunASR WS".to_owned());
+        let cloud_endpoint = req.cloud_endpoint.clone().unwrap_or_default();
+        let cloud_api_key = req.cloud_api_key.clone().unwrap_or_default();
+        let source_type = req.source_type.clone().unwrap_or_else(|| "mic".to_owned());
+        let mic_device = req
+            .mic_device
+            .clone()
+            .unwrap_or_else(|| "default".to_owned());
+        let simulate = req.simulate_input.unwrap_or(false);
+
+        let (bare_dev_host, active_dev_name) = if !simulate {
+            let bare = match ensure_mic_permission() {
+                MicPermission::Authorized => false,
+                MicPermission::NoUsageDescription => true,
+                MicPermission::Denied => {
+                    anyhow::bail!(
+                        "麦克风权限未授权：请在「系统设置 → 隐私与安全性 → 麦克风」中允许 Echo（或当前终端）访问麦克风"
+                    );
+                }
+            };
+            let resolved_name = resolve_input_device(&cpal::default_host(), &mic_device)
+                .ok()
+                .and_then(|d| d.name().ok())
+                .unwrap_or_else(|| mic_device.clone());
+            (bare, resolved_name)
+        } else {
+            (false, mic_device.clone())
+        };
+
+        let writer = SessionAudioWriter::create(data_dir, &session_id)?;
+        let paused = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+
+        let sid_for_sink = session_id.clone();
+        let db_for_sink = db.clone();
+        let emitter_for_sink = emitter.clone();
+        let speaker_tag = if source_type == "mixed" {
+            "mixed".to_owned()
+        } else {
+            "mic".to_owned()
+        };
+
+        let asr_sink: AsrSink = Arc::new(move |out: AsrOutput| match out {
+            AsrOutput::Interim {
+                utterance_id,
+                text,
+                start_ms,
+                end_ms,
+            } => {
+                let ev = TranscriptInterimEvent {
+                    utterance_id,
+                    session_id: sid_for_sink.clone(),
+                    text,
+                    start_ms,
+                    end_ms,
+                    is_final: false,
+                };
+                if let Ok(json) = serde_json::to_string(&ev) {
+                    emitter_for_sink(NativeEvent {
+                        topic: "transcript_interim",
+                        json,
+                    });
+                }
+            }
+            AsrOutput::Final {
+                utterance_id,
+                text,
+                start_ms,
+                end_ms,
+            } => {
+                match db_for_sink.insert_segment(
+                    &sid_for_sink,
+                    start_ms,
+                    end_ms,
+                    &text,
+                    Some(&speaker_tag),
+                    true,
+                    false,
+                ) {
+                    Ok(segment) => {
+                        let ev = TranscriptFinalEvent {
+                            utterance_id,
+                            segment,
+                        };
+                        if let Ok(json) = serde_json::to_string(&ev) {
+                            emitter_for_sink(NativeEvent {
+                                topic: "transcript_final",
+                                json,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        log::error!("failed to persist finalized segment: {e}");
+                    }
+                }
+            }
+        });
+
+        let mut asr: Box<dyn AsrEngine> = if asr_mode == "cloud" {
+            Box::new(CloudWsAsrEngine::new(
+                cloud_provider,
+                cloud_endpoint,
+                cloud_api_key,
+                asr_sink.clone(),
+            ))
+        } else {
+            Box::new(LocalVadAsrEngine::new(
+                data_dir,
+                &local_model,
+                vad_silence_ms,
+                asr_sink.clone(),
+            ))
+        };
+        asr.start(TARGET_SAMPLE_RATE)?;
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let worker_join = spawn_processing_worker(
+            data_dir.to_path_buf(),
+            db.clone(),
+            emitter.clone(),
+            session_id.clone(),
+            codec.clone(),
+            active_dev_name.clone(),
+            bare_dev_host,
+            writer,
+            asr,
+            cmd_rx,
+        )?;
+
+        let stream_thread = if simulate {
+            spawn_simulated_input_thread(paused.clone(), stopped.clone(), cmd_tx.clone(), asr_sink)?
+        } else {
+            spawn_cpal_input_thread(
+                mic_device,
+                source_type,
+                paused.clone(),
+                stopped.clone(),
+                cmd_tx.clone(),
+            )?
+        };
+
+        emit_session_state(&emitter, &session_id, "recording", None);
+        if !simulate && let Some(issue) = inspect_input_hardware(&active_dev_name) {
+            emit_session_state(&emitter, &session_id, "warning", Some(issue.message));
+        }
+
+        Ok(Self {
+            session_id,
+            codec,
+            paused,
+            stopped,
+            cmd_tx,
+            worker_join: Some(worker_join),
+            stream_thread: Mutex::new(Some(stream_thread)),
+        })
+    }
+
+    /// Pauses audio writing & ASR forwarding while keeping the session open.
+    pub fn pause(&self, db: &Database, emitter: &EventEmitter) -> Result<()> {
+        self.paused.store(true, Ordering::SeqCst);
+        db.set_session_status(&self.session_id, "paused")?;
+        emit_session_state(emitter, &self.session_id, "paused", None);
+        Ok(())
+    }
+
+    /// Resumes audio writing & ASR forwarding.
+    pub fn resume(&self, db: &Database, emitter: &EventEmitter) -> Result<()> {
+        self.paused.store(false, Ordering::SeqCst);
+        db.set_session_status(&self.session_id, "recording")?;
+        emit_session_state(emitter, &self.session_id, "recording", None);
+        Ok(())
+    }
+
+    /// Stops capture, flushes & encodes the single-session audio file, updates SQLite, and returns the finalized summary.
+    pub fn stop(mut self, db: &Database, emitter: &EventEmitter) -> Result<SessionSummary> {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(mut st) = self.stream_thread.lock().unwrap().take() {
+            st.drop_streams();
+        }
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let _ = self.cmd_tx.send(WorkerCmd::Stop(reply_tx));
+        let res = reply_rx
+            .recv_timeout(Duration::from_secs(10))
+            .context("timed out waiting for audio writer to finalize")??;
+        if let Some(j) = self.worker_join.take() {
+            let _ = j.join();
+        }
+
+        let (rel_path, byte_size, duration_ms) = res;
+        let ended_at = now_unix_ms();
+        db.finalize_session(
+            &self.session_id,
+            &rel_path,
+            byte_size,
+            ended_at,
+            duration_ms,
+            "completed",
+        )?;
+        emit_session_state(emitter, &self.session_id, "stopped", None);
+
+        db.get_session(&self.session_id)?
+            .context("finalized session missing from SQLite")
+    }
+}
+
+fn emit_session_state(
+    emitter: &EventEmitter,
+    session_id: &str,
+    state: &str,
+    message: Option<String>,
+) {
+    let ev = SessionStateEvent {
+        session_id: session_id.to_owned(),
+        state: state.to_owned(),
+        message,
+    };
+    if let Ok(json) = serde_json::to_string(&ev) {
+        emitter(NativeEvent {
+            topic: "session_state",
+            json,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_processing_worker(
+    data_dir: PathBuf,
+    db: Arc<Database>,
+    emitter: EventEmitter,
+    session_id: String,
+    codec: String,
+    device_name: String,
+    bare_dev_host: bool,
+    mut writer: SessionAudioWriter,
+    mut asr: Box<dyn AsrEngine>,
+    rx: mpsc::Receiver<WorkerCmd>,
+) -> Result<JoinHandle<()>> {
+    let handle = thread::Builder::new()
+        .name("echo-audio-worker".to_owned())
+        .spawn(move || {
+            let mut i16_buf = Vec::with_capacity(4096);
+            let mut last_level_emit = Instant::now() - Duration::from_millis(100);
+            let mut last_db_progress = Instant::now();
+            let mut seen_nonzero_audio = false;
+            let mut warned_silence = false;
+
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    WorkerCmd::Pcm(pcm_16k) => {
+                        if pcm_16k.is_empty() {
+                            continue;
+                        }
+                        if !seen_nonzero_audio && pcm_16k.iter().any(|&s| s.abs() > 1e-6) {
+                            seen_nonzero_audio = true;
+                        }
+                        i16_buf.clear();
+                        f32_to_i16(&pcm_16k, &mut i16_buf);
+                        if let Err(e) = writer.write_i16(&i16_buf) {
+                            log::error!("audio writer error: {e}");
+                        }
+                        if let Err(e) = asr.push_pcm(&pcm_16k) {
+                            log::warn!("ASR push_pcm error: {e}");
+                        }
+
+                        let elapsed_ms = writer.duration_ms();
+                        if !seen_nonzero_audio && !warned_silence && elapsed_ms >= 2000 {
+                            warned_silence = true;
+                            let issue = diagnose_silent_input(&device_name, bare_dev_host);
+                            emit_session_state(
+                                &emitter,
+                                &session_id,
+                                "warning",
+                                Some(issue.message),
+                            );
+                        }
+                        if last_level_emit.elapsed() >= Duration::from_millis(50) {
+                            last_level_emit = Instant::now();
+                            let level = (rms_level(&pcm_16k) * 4.2).clamp(0.0, 1.0);
+                            let ev = AudioLevelEvent { level, elapsed_ms };
+                            if let Ok(json) = serde_json::to_string(&ev) {
+                                emitter(NativeEvent {
+                                    topic: "audio_level",
+                                    json,
+                                });
+                            }
+                        }
+
+                        if last_db_progress.elapsed() >= Duration::from_secs(2) {
+                            last_db_progress = Instant::now();
+                            let _ = db.update_session_progress(&session_id, elapsed_ms);
+                        }
+                    }
+                    WorkerCmd::Stop(reply) => {
+                        let _ = asr.finish();
+                        let result = writer.finalize(&data_dir, &session_id, &codec);
+                        let _ = reply.send(result);
+                        break;
+                    }
+                }
+            }
+        })?;
+    Ok(handle)
+}
+
+fn spawn_cpal_input_thread(
+    mic_device: String,
+    source_type: String,
+    paused: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    cmd_tx: mpsc::Sender<WorkerCmd>,
+) -> Result<StreamThread> {
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+
+    let join = thread::Builder::new()
+        .name("echo-cpal-in".to_owned())
+        .spawn(move || {
+            let init = open_cpal_streams(&mic_device, &source_type, paused, stopped, cmd_tx);
+            match init {
+                Ok(streams) => {
+                    let _ = ready_tx.send(Ok(()));
+                    let _ = stop_rx.recv();
+                    drop(streams);
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                }
+            }
+        })?;
+
+    ready_rx
+        .recv()
+        .context("audio input thread terminated prematurely")??;
+
+    Ok(StreamThread {
+        stop_tx,
+        join: Some(join),
+    })
+}
+
+fn resolve_input_device(host: &cpal::Host, mic_device: &str) -> Result<cpal::Device> {
+    if mic_device == "default" || mic_device.trim().is_empty() {
+        host.default_input_device()
+            .context("未找到可用的系统默认麦克风设备")
+    } else {
+        host.input_devices()?
+            .find(|d| d.name().ok().as_deref() == Some(mic_device))
+            .or_else(|| host.default_input_device())
+            .context("未找到指定的麦克风输入设备")
+    }
+}
+
+/// Converts normalized RMS energy `[0.0, 1.0]` to decibels clamped to `[-96.0, 0.0]`.
+pub fn rms_to_db(rms: f64) -> f64 {
+    if rms <= 1e-6 {
+        -96.0
+    } else {
+        (20.0 * rms.log10()).clamp(-96.0, 0.0)
+    }
+}
+
+/// Ephemeral microphone test session streaming live input RMS/dB without writing files or DB rows.
+pub struct AudioTestController {
+    stopped: Arc<AtomicBool>,
+    stream_thread: Mutex<Option<StreamThread>>,
+}
+
+impl AudioTestController {
+    /// Opens the chosen input device via `cpal` and emits `"audio_test_level"` events at ~20Hz.
+    pub fn start(mic_device: &str, emitter: EventEmitter) -> Result<(Self, AudioTestStatusDto)> {
+        let (perm, bare_dev_host) = match ensure_mic_permission() {
+            MicPermission::Authorized => ("authorized", false),
+            MicPermission::NoUsageDescription => ("no_usage_description", true),
+            MicPermission::Denied => {
+                anyhow::bail!(
+                    "麦克风权限未授权：请在「系统设置 → 隐私与安全性 → 麦克风」中允许 Echo（或当前终端）访问麦克风"
+                );
+            }
+        };
+
+        let host = cpal::default_host();
+        let device = resolve_input_device(&host, mic_device)?;
+        let device_name = device
+            .name()
+            .unwrap_or_else(|_| "System Default Microphone".to_owned());
+        let supported = device
+            .default_input_config()
+            .context("无法读取音频输入设备默认配置")?;
+        let sample_rate = supported.sample_rate().0;
+        let channels = supported.channels();
+        let initial_issue = inspect_input_hardware(&device_name);
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+
+        let stopped_stream = stopped.clone();
+        let mic_name_owned = device_name.clone();
+        let stream_join = thread::Builder::new()
+            .name("echo-test-in".to_owned())
+            .spawn(move || {
+                let open_res = (|| -> Result<cpal::Stream> {
+                    let host = cpal::default_host();
+                    let dev = resolve_input_device(&host, &mic_name_owned)?;
+                    let stream = build_input_stream(&dev, paused, stopped_stream, cmd_tx)?;
+                    stream.play()?;
+                    Ok(stream)
+                })();
+                match open_res {
+                    Ok(stream) => {
+                        let _ = ready_tx.send(Ok(()));
+                        let _ = stop_rx.recv();
+                        drop(stream);
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                }
+            })?;
+
+        ready_rx
+            .recv()
+            .context("audio test input thread terminated prematurely")??;
+
+        let stopped_worker = stopped.clone();
+        let diag_device_name = device_name.clone();
+        let mut last_diag = Instant::now() - Duration::from_millis(600);
+        let mut cached_issue = initial_issue.clone();
+        let mut seen_signal = false;
+        thread::Builder::new()
+            .name("echo-test-meter".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let mut last_emit = Instant::now() - Duration::from_millis(60);
+                let mut win_samples: Vec<f32> = Vec::with_capacity(1600);
+                while let Ok(cmd) = cmd_rx.recv() {
+                    if stopped_worker.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let WorkerCmd::Pcm(pcm_16k) = cmd {
+                        win_samples.extend_from_slice(&pcm_16k);
+                        if last_emit.elapsed() >= Duration::from_millis(50)
+                            && !win_samples.is_empty()
+                        {
+                            last_emit = Instant::now();
+                            let rms = rms_level(&win_samples);
+                            let peak = win_samples
+                                .iter()
+                                .fold(0.0_f64, |acc, &s| acc.max((s as f64).abs()));
+                            let has_signal = peak > 1e-5;
+                            if has_signal {
+                                seen_signal = true;
+                                cached_issue = None;
+                            } else if !seen_signal
+                                && last_diag.elapsed() >= Duration::from_millis(500)
+                            {
+                                last_diag = Instant::now();
+                                let elapsed_ms = started.elapsed().as_millis() as i64;
+                                cached_issue = if elapsed_ms >= 1500 {
+                                    Some(diagnose_silent_input(&diag_device_name, bare_dev_host))
+                                } else {
+                                    inspect_input_hardware(&diag_device_name)
+                                };
+                            }
+                            let level = (rms * 4.2).clamp(0.0, 1.0);
+                            let db = rms_to_db(rms);
+                            let ev = AudioTestLevelEvent {
+                                level,
+                                peak,
+                                db,
+                                has_signal,
+                                elapsed_ms: started.elapsed().as_millis() as i64,
+                                warning_badge: cached_issue.as_ref().map(|i| i.badge.to_owned()),
+                                warning_message: cached_issue.as_ref().map(|i| i.message.clone()),
+                            };
+                            if let Ok(json) = serde_json::to_string(&ev) {
+                                emitter(NativeEvent {
+                                    topic: "audio_test_level",
+                                    json,
+                                });
+                            }
+                            win_samples.clear();
+                        }
+                    }
+                }
+            })?;
+
+        let status = AudioTestStatusDto {
+            device_name,
+            sample_rate,
+            channels,
+            permission: perm.to_owned(),
+            warning_badge: initial_issue.as_ref().map(|i| i.badge.to_owned()),
+            warning_message: initial_issue.map(|i| i.message),
+        };
+
+        Ok((
+            Self {
+                stopped,
+                stream_thread: Mutex::new(Some(StreamThread {
+                    stop_tx,
+                    join: Some(stream_join),
+                })),
+            },
+            status,
+        ))
+    }
+
+    /// Stops the live audio input test stream.
+    pub fn stop(self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(mut st) = self.stream_thread.lock().unwrap().take() {
+            st.drop_streams();
+        }
+    }
+}
+
+fn open_cpal_streams(
+    mic_device: &str,
+    source_type: &str,
+    paused: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    cmd_tx: mpsc::Sender<WorkerCmd>,
+) -> Result<Vec<cpal::Stream>> {
+    let host = cpal::default_host();
+    let device = resolve_input_device(&host, mic_device)?;
+
+    let mut streams = Vec::new();
+    let mic_stream = build_input_stream(&device, paused.clone(), stopped.clone(), cmd_tx.clone())?;
+    mic_stream.play()?;
+    streams.push(mic_stream);
+
+    if source_type == "mixed" {
+        // On Linux (PipeWire/PulseAudio) or macOS with virtual loopback device, capture monitor stream alongside mic.
+        if let Ok(devices) = host.input_devices() {
+            for dev in devices {
+                if let Ok(name) = dev.name() {
+                    let lower = name.to_ascii_lowercase();
+                    let is_monitor = lower.contains("monitor")
+                        || lower.contains("loopback")
+                        || lower.contains("blackhole");
+                    if is_monitor && name != device.name().unwrap_or_default() {
+                        if let Ok(mon_stream) = build_input_stream(
+                            &dev,
+                            paused.clone(),
+                            stopped.clone(),
+                            cmd_tx.clone(),
+                        ) && mon_stream.play().is_ok()
+                        {
+                            streams.push(mon_stream);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(streams)
+}
+
+fn build_input_stream(
+    device: &cpal::Device,
+    paused: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    cmd_tx: mpsc::Sender<WorkerCmd>,
+) -> Result<cpal::Stream> {
+    let supported = device
+        .default_input_config()
+        .context("无法读取音频输入设备默认配置")?;
+    let sample_rate = supported.sample_rate().0;
+    let channels = supported.channels() as usize;
+    let sample_format = supported.sample_format();
+    let config: cpal::StreamConfig = supported.into();
+
+    let err_fn = |err| log::error!("cpal input stream error: {err}");
+
+    let resampler = Arc::new(Mutex::new(MonoResampler::new(sample_rate, channels)));
+
+    let stream = match sample_format {
+        cpal::SampleFormat::F32 => {
+            let r = resampler.clone();
+            device.build_input_stream(
+                &config,
+                move |data: &[f32], _| {
+                    if stopped.load(Ordering::Relaxed) || paused.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let mut out = Vec::with_capacity(data.len() / channels.max(1));
+                    r.lock().unwrap().push_interleaved(data, &mut out);
+                    if !out.is_empty() {
+                        let _ = cmd_tx.send(WorkerCmd::Pcm(out));
+                    }
+                },
+                err_fn,
+                None,
+            )?
+        }
+        cpal::SampleFormat::I16 => {
+            let r = resampler.clone();
+            device.build_input_stream(
+                &config,
+                move |data: &[i16], _| {
+                    if stopped.load(Ordering::Relaxed) || paused.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let floats: Vec<f32> = data.iter().map(|&s| (s as f32) / 32768.0).collect();
+                    let mut out = Vec::with_capacity(floats.len() / channels.max(1));
+                    r.lock().unwrap().push_interleaved(&floats, &mut out);
+                    if !out.is_empty() {
+                        let _ = cmd_tx.send(WorkerCmd::Pcm(out));
+                    }
+                },
+                err_fn,
+                None,
+            )?
+        }
+        cpal::SampleFormat::U16 => {
+            let r = resampler;
+            device.build_input_stream(
+                &config,
+                move |data: &[u16], _| {
+                    if stopped.load(Ordering::Relaxed) || paused.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let floats: Vec<f32> = data
+                        .iter()
+                        .map(|&s| ((s as f32) - 32768.0) / 32768.0)
+                        .collect();
+                    let mut out = Vec::with_capacity(floats.len() / channels.max(1));
+                    r.lock().unwrap().push_interleaved(&floats, &mut out);
+                    if !out.is_empty() {
+                        let _ = cmd_tx.send(WorkerCmd::Pcm(out));
+                    }
+                },
+                err_fn,
+                None,
+            )?
+        }
+        other => anyhow::bail!("unsupported cpal input sample format: {other:?}"),
+    };
+
+    Ok(stream)
+}
+
+fn spawn_simulated_input_thread(
+    paused: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    cmd_tx: mpsc::Sender<WorkerCmd>,
+    asr_sink: AsrSink,
+) -> Result<StreamThread> {
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let script = [
+        (
+            "现在开始入字，音频流通过西帕尔实时采集",
+            "现在开始录制，音频流正通过 cpal 以 16kHz 单声道实时送入转写管线。",
+        ),
+        (
+            "未结束的句子会用蓝色显示，方便区分可能被就正的内容",
+            "未结束的句子会用蓝色显示，方便区分可能被纠正的内容，断句结束后转为正常白色。",
+        ),
+        (
+            "每一句定稿后的字幕都会写入本地数据库和全文索引",
+            "每一句定稿后的字幕都会自动写入本地 SQLite，并同步更新 FTS5 检索索引。",
+        ),
+    ];
+
+    let join = thread::Builder::new()
+        .name("echo-sim-in".to_owned())
+        .spawn(move || {
+            let mut tick: u64 = 0;
+            let mut line_idx: usize = 0;
+            let mut step_in_line: usize = 0;
+            let mut utterance_id = Uuid::new_v4().to_string();
+            let mut utterance_start_ms: i64 = 0;
+            let mut elapsed_ms: i64 = 0;
+            let samples_per_tick = 800; // 50ms @ 16kHz
+
+            loop {
+                if stopped.load(Ordering::Relaxed) || stop_rx.try_recv().is_ok() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+                if paused.load(Ordering::Relaxed) || stopped.load(Ordering::Relaxed) {
+                    continue;
+                }
+
+                // Synthesize soft audible harmonic wave (silent enough not to irritate, strong enough for waveform)
+                let mut pcm = Vec::with_capacity(samples_per_tick);
+                for i in 0..samples_per_tick {
+                    let t = ((tick as usize * samples_per_tick + i) as f32)
+                        / (TARGET_SAMPLE_RATE as f32);
+                    let amp = 0.08 * (1.0 + 0.5 * (t * 3.0).sin());
+                    let s = amp * (2.0 * std::f32::consts::PI * 330.0 * t).sin();
+                    pcm.push(s);
+                }
+                let _ = cmd_tx.send(WorkerCmd::Pcm(pcm));
+                tick += 1;
+                elapsed_ms += 50;
+
+                // Stream realistic interim -> correction -> final every ~2 ticks
+                if tick.is_multiple_of(2) {
+                    let (draft, final_text) = script[line_idx % script.len()];
+                    let draft_chars: Vec<char> = draft.chars().collect();
+                    step_in_line += 1;
+                    if step_in_line <= draft_chars.len() {
+                        let partial: String = draft_chars[..step_in_line].iter().collect();
+                        asr_sink(AsrOutput::Interim {
+                            utterance_id: utterance_id.clone(),
+                            text: partial,
+                            start_ms: utterance_start_ms,
+                            end_ms: elapsed_ms,
+                        });
+                    } else if step_in_line <= draft_chars.len() + 3 {
+                        asr_sink(AsrOutput::Interim {
+                            utterance_id: utterance_id.clone(),
+                            text: final_text.to_owned(),
+                            start_ms: utterance_start_ms,
+                            end_ms: elapsed_ms,
+                        });
+                    } else {
+                        asr_sink(AsrOutput::Final {
+                            utterance_id: utterance_id.clone(),
+                            text: final_text.to_owned(),
+                            start_ms: utterance_start_ms,
+                            end_ms: elapsed_ms,
+                        });
+                        line_idx += 1;
+                        step_in_line = 0;
+                        utterance_id = Uuid::new_v4().to_string();
+                        utterance_start_ms = elapsed_ms;
+                    }
+                }
+            }
+        })?;
+
+    Ok(StreamThread {
+        stop_tx,
+        join: Some(join),
+    })
+}

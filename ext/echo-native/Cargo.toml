@@ -1,0 +1,30 @@
+[package]
+name = "echo-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+nsh-core = "0.9.0"
+rusqlite = { version = "0.37.0", features = ["bundled"] }
+cpal = "0.15"
+symphonia = { version = "0.5.5", features = ["flac", "ogg", "vorbis", "wav", "pcm"] }
+flacenc = "0.5.1"
+hound = "3.5.1"
+async-channel = "2.5.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.20", features = ["v4"] }
+anyhow = "1.0"
+log = "0.4"
+directories = "6.0.0"
+url = "2.5"
+tungstenite = { version = "0.26.2", features = ["native-tls"] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.2"
+
+[dev-dependencies]
+tempfile = "3.15"
