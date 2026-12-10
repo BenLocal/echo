@@ -405,6 +405,22 @@ impl Database {
         Ok(next)
     }
 
+    /// Deletes a single transcript segment (and its FTS5 index row) and returns its `session_id`.
+    pub fn delete_segment(&self, segment_id: i64) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let session_id: Option<String> = conn
+            .query_row(
+                "SELECT session_id FROM segments WHERE id = ?1",
+                params![segment_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if session_id.is_some() {
+            conn.execute("DELETE FROM segments WHERE id = ?1", params![segment_id])?;
+        }
+        Ok(session_id)
+    }
+
     /// Marks the latest segment in `session_id` as bookmarked and returns its ID.
     pub fn bookmark_latest(&self, session_id: &str) -> Result<Option<i64>> {
         let conn = self.conn.lock().unwrap();

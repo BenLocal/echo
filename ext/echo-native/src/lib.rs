@@ -436,10 +436,33 @@ impl EchoNative {
         .map_err(|e| e.to_string())?
     }
 
+    /// Deletes a single transcript segment and its FTS5 index row.
+    pub async fn delete_segment(segment_id: i64) -> Result<bool, String> {
+        blocking(move || {
+            let rt = runtime()?;
+            let deleted = rt
+                .db
+                .delete_segment(segment_id)
+                .map_err(|e| e.to_string())?;
+            Ok(deleted.is_some())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
     /// Deletes a session, its transcript segments, and its local audio file.
     pub async fn delete_session(session_id: String) -> Result<bool, String> {
         blocking(move || {
             let rt = runtime()?;
+            if rt
+                .recording
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|r| r.session_id == session_id)
+            {
+                return Err("请先停止当前录音后再删除会话".to_owned());
+            }
             rt.player.stop();
             let audio_rel = rt
                 .db
@@ -1102,6 +1125,72 @@ mod tests {
     }
 
     #[test]
+    fn delete_segment_removes_row_and_fts_entry() {
+        let tmp = TempDir::new().unwrap();
+        let db = Database::open(tmp.path()).unwrap();
+
+        db.create_session(
+            "s_seg_del",
+            "片段删除测试",
+            "mic",
+            "completed",
+            "FLAC 16kHz",
+            "sherpa-onnx",
+            "audio/s_seg_del.flac",
+            1_700_000_000_000,
+        )
+        .unwrap();
+
+        let seg1 = db
+            .insert_segment(
+                "s_seg_del",
+                0,
+                2000,
+                "独立删除片段验证内容",
+                Some("mic"),
+                true,
+                true,
+            )
+            .unwrap();
+        let seg2 = db
+            .insert_segment(
+                "s_seg_del",
+                2500,
+                5000,
+                "保留下来的第二句字幕",
+                Some("mic"),
+                true,
+                false,
+            )
+            .unwrap();
+
+        assert_eq!(
+            db.search_segments("独立删除片段验证", Some("s_seg_del"))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let deleted_sid = db.delete_segment(seg1.id).unwrap();
+        assert_eq!(deleted_sid.as_deref(), Some("s_seg_del"));
+        assert!(db.delete_segment(seg1.id).unwrap().is_none());
+
+        let remaining = db.get_session_segments("s_seg_del").unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, seg2.id);
+
+        assert!(
+            db.search_segments("独立删除片段验证", Some("s_seg_del"))
+                .unwrap()
+                .is_empty()
+        );
+
+        let summary = db.get_session("s_seg_del").unwrap().unwrap();
+        assert_eq!(summary.segment_count, 1);
+        assert_eq!(summary.bookmark_count, 0);
+    }
+
+    #[test]
     fn resampler_converts_48k_stereo_to_16k_mono() {
         let mut r = MonoResampler::new(48_000, 2);
         // 1 second of 48kHz stereo sine wave (96,000 f32 samples)
@@ -1350,5 +1439,210 @@ mod tests {
 
         let txt = format_export(&sess, &segs, "txt").unwrap();
         assert_eq!(txt.content, "[00:00:12] 这是一条带书签的字幕。");
+    }
+
+    #[test]
+    fn sensevoice_streaming_helpers_commit_overlap_and_split_sentences() {
+        use crate::asr::sensevoice::{
+            Decoded, drop_context, forced_cut, join_tokens, split_sentences, stable_prefix,
+        };
+
+        let tokens: Vec<String> = ["今", "天", "。", "下", "一", "句", "。"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let timestamps = vec![0.10, 0.28, 0.42, 0.70, 0.88, 1.05, 1.20];
+
+        let commit = stable_prefix(&tokens, &timestamps).expect("expected stable leading prefix");
+        assert_eq!(commit.text, "今天。");
+        // Cut happens before "下" (0.70 - 0.12 = 0.58).
+        assert!((commit.cut_secs - 0.58).abs() < 1e-4);
+
+        // Forced cut keeps remainder punctuation-free at start.
+        let forced = forced_cut(&tokens, &timestamps, 0.65).expect("expected forced cut");
+        assert_eq!(forced.text, "今天。");
+
+        // Left-context trimming drops tokens that fell inside the committed overlap.
+        let trimmed = drop_context(
+            Decoded {
+                text: join_tokens(&tokens),
+                tokens,
+                timestamps,
+            },
+            0.50,
+        )
+        .expect("expected remaining suffix tokens");
+        assert_eq!(trimmed.text, "下一句。");
+
+        let sentences = split_sentences("今天讨论3.5版本！下一句在这里。", 1000, 5000);
+        assert_eq!(sentences.len(), 2);
+        assert_eq!(sentences[0].text, "今天讨论3.5版本！");
+        assert_eq!(sentences[1].text, "下一句在这里。");
+        assert!(sentences[0].start_ms == 1000 && sentences[0].end_ms > sentences[0].start_ms);
+        assert!(sentences[1].start_ms == sentences[0].end_ms && sentences[1].end_ms == 5000);
+    }
+
+    #[test]
+    fn async_asr_worker_coalesces_and_flushes_on_finish() {
+        use crate::asr::AsrEngine;
+        use crate::asr::worker::AsyncAsrWorker;
+        use std::sync::{Arc, Mutex};
+
+        struct MockEngine {
+            seen_samples: Arc<Mutex<usize>>,
+            finished: Arc<Mutex<bool>>,
+        }
+
+        impl AsrEngine for MockEngine {
+            fn start(&mut self, _sample_rate: u32) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn push_pcm(&mut self, pcm_16k_mono: &[f32]) -> anyhow::Result<()> {
+                *self.seen_samples.lock().unwrap() += pcm_16k_mono.len();
+                Ok(())
+            }
+            fn finish(&mut self) -> anyhow::Result<()> {
+                *self.finished.lock().unwrap() = true;
+                Ok(())
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(0usize));
+        let finished = Arc::new(Mutex::new(false));
+        let mut worker = AsyncAsrWorker::spawn(Box::new(MockEngine {
+            seen_samples: seen.clone(),
+            finished: finished.clone(),
+        }))
+        .unwrap();
+
+        worker.push_pcm(&[0.1; 1600]).unwrap();
+        worker.push_pcm(&[0.2; 3200]).unwrap();
+        worker.finish().unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), 4800);
+        assert!(*finished.lock().unwrap());
+    }
+
+    #[test]
+    fn player_concurrent_play_calls_never_overlap_or_leak() {
+        use crate::player::PlayerController;
+        use std::sync::{Arc, Mutex};
+
+        let tmp = TempDir::new().unwrap();
+        let flac_path = tmp.path().join("concurrent.flac");
+        let pcm = vec![0i16; 16_000 * 2];
+        write_flac_i16(&flac_path, &pcm, 16_000).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ev_clone = events.clone();
+        let emitter: crate::audio::capture::EventEmitter = Arc::new(move |ev| {
+            ev_clone.lock().unwrap().push(ev.json);
+        });
+
+        let player = Arc::new(PlayerController::new(emitter));
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let p = player.clone();
+            let path = flac_path.clone();
+            handles.push(std::thread::spawn(move || {
+                p.play("s_conc".to_owned(), path, i * 250, 2000, 1.0)
+            }));
+        }
+        for h in handles {
+            assert!(h.join().unwrap().is_ok());
+        }
+
+        player.stop();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        events.lock().unwrap().clear();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "expected zero playback_progress events after stop()"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn sensevoice_real_model_streams_interim_corrections_and_punctuated_final() {
+        use crate::asr::local::resolve_sensevoice_assets;
+        use crate::asr::sensevoice::SenseVoiceStreamingEngine;
+        use crate::asr::{AsrEngine, AsrOutput, AsrSink};
+        use std::path::Path;
+        use std::sync::{Arc, Mutex};
+
+        let tmp = TempDir::new().unwrap();
+        let assets = resolve_sensevoice_assets(tmp.path())
+            .expect("set ECHO_ASR_MODELS_DIR or install models under <data_dir>/models");
+
+        let wav_path = std::env::var("ECHO_TEST_WAV")
+            .map(std::path::PathBuf::from)
+            .ok()
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let candidate = assets.model.parent()?.join("test_wavs/zh.wav");
+                candidate.is_file().then_some(candidate)
+            })
+            .expect("expected test_wavs/zh.wav next to SenseVoice model or ECHO_TEST_WAV");
+
+        let mut reader = hound::WavReader::open(Path::new(&wav_path)).unwrap();
+        let spec = reader.spec();
+        assert_eq!(spec.sample_rate, 16_000);
+        let samples: Vec<f32> = match spec.sample_format {
+            hound::SampleFormat::Int => reader
+                .samples::<i16>()
+                .map(|s| s.unwrap() as f32 / 32768.0)
+                .collect(),
+            hound::SampleFormat::Float => reader.samples::<f32>().map(|s| s.unwrap()).collect(),
+        };
+
+        let outputs = Arc::new(Mutex::new(Vec::<AsrOutput>::new()));
+        let out_clone = outputs.clone();
+        let sink: AsrSink = Arc::new(move |ev| {
+            out_clone.lock().unwrap().push(ev);
+        });
+
+        let mut engine = SenseVoiceStreamingEngine::new(assets, 250, sink).unwrap();
+        engine.start(16_000).unwrap();
+        // Feed 100ms chunks to simulate real-time microphone/system capture.
+        for chunk in samples.chunks(1600) {
+            engine.push_pcm(chunk).unwrap();
+        }
+        engine.finish().unwrap();
+
+        let collected = outputs.lock().unwrap();
+        let interim_count = collected
+            .iter()
+            .filter(|o| matches!(o, AsrOutput::Interim { text, .. } if !text.is_empty()))
+            .count();
+        let finals: Vec<_> = collected
+            .iter()
+            .filter_map(|o| match o {
+                AsrOutput::Final {
+                    text,
+                    start_ms,
+                    end_ms,
+                    ..
+                } => Some((text.as_str(), *start_ms, *end_ms)),
+                _ => None,
+            })
+            .collect();
+
+        assert!(
+            interim_count >= 2,
+            "expected multiple interim revisions, got {interim_count}"
+        );
+        assert!(!finals.is_empty(), "expected at least one final segment");
+        let full_text: String = finals.iter().map(|f| f.0).collect::<Vec<_>>().join("");
+        assert!(!full_text.is_empty());
+        assert!(
+            full_text
+                .chars()
+                .any(|c| matches!(c, '。' | '，' | '！' | '？' | ',' | '.' | '!' | '?')),
+            "expected SenseVoice built-in punctuation in {full_text:?}"
+        );
+        for (_, start_ms, end_ms) in &finals {
+            assert!(end_ms > start_ms, "invalid range {start_ms}..{end_ms}");
+        }
     }
 }

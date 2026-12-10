@@ -217,6 +217,7 @@ pub struct PlayerController {
     emitter: EventEmitter,
     waveform_cache: Mutex<HashMap<PathBuf, Vec<f64>>>,
     active: Mutex<Option<ActivePlayback>>,
+    play_gen: AtomicU64,
 }
 
 struct ActivePlayback {
@@ -239,6 +240,12 @@ impl ActivePlayback {
     }
 }
 
+impl Drop for ActivePlayback {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+}
+
 impl PlayerController {
     /// Creates a new playback controller.
     pub fn new(emitter: EventEmitter) -> Self {
@@ -246,6 +253,7 @@ impl PlayerController {
             emitter,
             waveform_cache: Mutex::new(HashMap::new()),
             active: Mutex::new(None),
+            play_gen: AtomicU64::new(0),
         }
     }
 
@@ -276,11 +284,24 @@ impl PlayerController {
         duration_hint_ms: i64,
         rate: f64,
     ) -> Result<()> {
-        self.stop();
+        let play_id = self.play_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.stop_active_only(false);
 
         let decoded = decode_audio_from(&audio_path, start_ms)?;
+        if self.play_gen.load(Ordering::SeqCst) != play_id {
+            return Ok(());
+        }
+
         let total_ms = decoded.duration_ms.max(duration_hint_ms).max(1000);
         let safe_start = start_ms.clamp(0, total_ms);
+
+        let mut guard = self.active.lock().unwrap();
+        if self.play_gen.load(Ordering::SeqCst) != play_id {
+            return Ok(());
+        }
+        if let Some(mut old) = guard.take() {
+            old.stop_and_join();
+        }
 
         let rate_bits = Arc::new(AtomicU64::new(rate.clamp(0.5, 3.0).to_bits()));
         let paused = Arc::new(AtomicBool::new(false));
@@ -303,7 +324,7 @@ impl PlayerController {
                 );
             })?;
 
-        *self.active.lock().unwrap() = Some(ActivePlayback {
+        *guard = Some(ActivePlayback {
             session_id,
             audio_path: path_clone,
             duration_ms: total_ms,
@@ -383,13 +404,20 @@ impl PlayerController {
 
     /// Stops playback immediately.
     pub fn stop(&self) {
+        self.play_gen.fetch_add(1, Ordering::SeqCst);
+        self.stop_active_only(true);
+    }
+
+    fn stop_active_only(&self, emit_stopped: bool) {
         let mut guard = self.active.lock().unwrap();
         if let Some(mut active) = guard.take() {
             let cur = active.current_ms_atomic.load(Ordering::Relaxed) as i64;
             let sid = active.session_id.clone();
             let dur = active.duration_ms;
             active.stop_and_join();
-            emit_playback_progress(&self.emitter, &sid, cur, dur, false);
+            if emit_stopped {
+                emit_playback_progress(&self.emitter, &sid, cur, dur, false);
+            }
         }
     }
 }
@@ -475,12 +503,15 @@ fn run_playback_loop(
         current_ms_atomic.store(clamped_ms as u64, Ordering::Relaxed);
 
         if finished.load(Ordering::Relaxed) || clamped_ms >= total_ms {
+            if stopped.load(Ordering::Relaxed) {
+                break;
+            }
             current_ms_atomic.store(total_ms as u64, Ordering::Relaxed);
             emit_playback_progress(&emitter, &session_id, total_ms, total_ms, false);
             break;
         }
 
-        if !is_paused {
+        if !is_paused && !stopped.load(Ordering::Relaxed) {
             emit_playback_progress(&emitter, &session_id, clamped_ms, total_ms, true);
         }
     }
