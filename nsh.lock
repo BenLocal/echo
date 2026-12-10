@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "echo-native",
+      "version": "0.1.0",
+      "path": "ext/echo-native",
+      "module": "echo-native"
+    }
+  ]
+}
