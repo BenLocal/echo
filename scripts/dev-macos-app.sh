@@ -6,6 +6,13 @@ NSH="${NSH:-$(command -v nsh 2>/dev/null || echo "$HOME/.local/bin/nsh")}"
 PORT="${PORT:-8790}"
 PREPARE_ONLY=0
 
+if [[ -z "${SHERPA_ONNX_LIB_DIR:-}" ]]; then
+  AUTO_LIB_DIR="$(find "$ROOT/third_party/sherpa-onnx" -maxdepth 2 -type d -name lib 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$AUTO_LIB_DIR" ]]; then
+    export SHERPA_ONNX_LIB_DIR="$AUTO_LIB_DIR"
+  fi
+fi
+
 for arg in "$@"; do
   case "$arg" in
     --prepare-only) PREPARE_ONLY=1 ;;
@@ -13,10 +20,26 @@ for arg in "$@"; do
 done
 
 HOST_BIN="$ROOT/target/debug/nsh-app-echo-native-macos-host"
-if [[ ! -x "$HOST_BIN" ]] || [[ "$(nm -gU "$HOST_BIN" 2>/dev/null | grep -c "echo_macos_mic_auth_status" || true)" -eq 0 ]]; then
-  echo "Error: macOS debug host missing or outdated ($HOST_BIN)." >&2
-  echo "Run 'make dev' once until Echo opens, press Ctrl-C to stop it, then run 'make dev-app'." >&2
-  exit 1
+NEED_HOST_BUILD=0
+if [[ ! -x "$HOST_BIN" ]] \
+  || [[ "$(nm -gU "$HOST_BIN" 2>/dev/null | grep -c "echo_macos_mic_auth_status" || true)" -eq 0 ]] \
+  || [[ "$(nm -gU "$HOST_BIN" 2>/dev/null | grep -c "SherpaOnnxCreateOfflineRecognizer" || true)" -eq 0 ]] \
+  || [[ -n "$(find "$ROOT/ext/echo-native/src" "$ROOT/ext/echo-native/Cargo.toml" "$ROOT/ext/echo-native/build.rs" -type f -newer "$HOST_BIN" 2>/dev/null | head -n 1)" ]]; then
+  NEED_HOST_BUILD=1
+fi
+
+if [[ "$NEED_HOST_BUILD" -eq 1 ]]; then
+  echo "Building updated macOS native host ($HOST_BIN)..."
+  if [[ ! -f "$ROOT/.nsh/rust-describe/Cargo.toml" ]]; then
+    "$NSH" check
+  fi
+  PATH="$HOME/.cargo/bin:$PATH" \
+  CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
+  RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-2}" \
+    cargo build \
+      --manifest-path "$ROOT/.nsh/rust-describe/Cargo.toml" \
+      -p nsh-app-echo-native-macos-host \
+      --target-dir "$ROOT/target"
 fi
 
 APP_BUNDLE="$ROOT/.nsh/dev/EchoDev.app"

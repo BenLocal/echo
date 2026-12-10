@@ -27,4 +27,5 @@ rustc-ice-*.txt
 .nsh/
 package/
 node_modules/
+third_party/
 .DS_Store
