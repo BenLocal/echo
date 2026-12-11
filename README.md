@@ -100,6 +100,8 @@ make clean
 
 所有录音文件、SQLite 数据库（`echo.db`）、配置文件（`config.json`）与离线模型目录默认存放在系统应用数据目录下（macOS 为 `~/Library/Application Support/dev.echo.app`，Linux 为 `~/.local/share/dev.echo.app`）。
 
+转写设置在 `config.json` 中以密文保存。备份或迁移配置时，需要同时保留同目录的 `asr-config.key`。
+
 开发或测试时可设置环境变量 `ECHO_DATA_DIR` 覆盖数据存储路径，避免污染日常使用数据；`make test-ui` 会自动使用临时目录并在测试结束后清理。
 
 ## 许可证

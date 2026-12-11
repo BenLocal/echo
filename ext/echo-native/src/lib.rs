@@ -47,14 +47,20 @@ struct EchoRuntime {
 }
 
 static RUNTIME: OnceLock<Arc<EchoRuntime>> = OnceLock::new();
+static RUNTIME_INIT: Mutex<()> = Mutex::new(());
 
 fn runtime() -> Result<Arc<EchoRuntime>, String> {
     if let Some(rt) = RUNTIME.get() {
         return Ok(rt.clone());
     }
+    let _init = RUNTIME_INIT.lock().unwrap();
+    if let Some(rt) = RUNTIME.get() {
+        return Ok(rt.clone());
+    }
+
     let data_dir = resolve_data_dir().map_err(|e| e.to_string())?;
     let db = Arc::new(Database::open(&data_dir).map_err(|e| e.to_string())?);
-    let config = load_config(&data_dir);
+    let config = load_config(&data_dir).map_err(|e| e.to_string())?;
     let recovered = recover_unfinished_sessions(&data_dir, &db).unwrap_or_default();
 
     let subscribers: SubscriberMap = Arc::new(Mutex::new(HashMap::new()));
@@ -1218,7 +1224,7 @@ mod tests {
             ..AppConfig::default()
         };
         save_config(tmp.path(), &cfg).unwrap();
-        let loaded = load_config(tmp.path());
+        let loaded = load_config(tmp.path()).unwrap();
         assert_eq!(loaded, cfg);
 
         let sess = SessionSummary {

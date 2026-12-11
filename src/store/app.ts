@@ -262,6 +262,7 @@ export async function persistConfig(patch?: Partial<AppConfig>) {
     await EchoNative.saveConfig(currentConfigSnapshot());
   } catch (e) {
     console.warn("failed to persist config:", e);
+    showToast("设置保存失败");
   }
 }
 
@@ -914,6 +915,7 @@ export async function initApp(): Promise<void> {
     }
   } catch (err) {
     console.error("Echo init error:", err);
+    showToast(`无法初始化 Echo：${(err as Error).message}`);
   } finally {
     appReady.set(true);
   }
