@@ -33,9 +33,19 @@ export const audioCodec = signal<string>("FLAC 16kHz");
 export const asrMode = signal<"local" | "cloud">("local");
 export const localModel = signal<"sensevoice" | "paraformer">("sensevoice");
 export const vadSilenceMs = signal<number>(800);
-export const cloudProvider = signal<string>("FunASR WS");
+export const builtinCloudProviders = ["FunASR WS", "Deepgram WS"] as const;
+export const cloudProvider = signal<string>(builtinCloudProviders[0]);
 export const cloudEndpoint = signal<string>("wss://dashscope.aliyuncs.com/api-ws/v1/inference");
 export const cloudApiKey = signal<string>("");
+export const optionalCloudProvider = signal<string | null>(null);
+export const usesOptionalCloudProvider = () => cloudProvider() === optionalCloudProvider();
+export const cloudProviderSupported = () => {
+  const name = cloudProvider().toLowerCase();
+  return usesOptionalCloudProvider() || name.includes("funasr") || name.includes("deepgram");
+};
+export const iflytekEndpoint = signal("");
+export const iflytekApiKey = signal("");
+export const iflytekApiSecret = signal("");
 
 // Shell visibility signals
 export const mainWindowOpen = signal<boolean>(true);
@@ -215,6 +225,9 @@ function applyConfigToSignals(cfg: AppConfig) {
     cfg.cloudEndpoint || "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
   );
   cloudApiKey.set(cfg.cloudApiKey || "");
+  iflytekEndpoint.set(cfg.iflytekEndpoint ?? "");
+  iflytekApiKey.set(cfg.iflytekApiKey ?? "");
+  iflytekApiSecret.set(cfg.iflytekApiSecret ?? "");
 }
 
 function currentConfigSnapshot(): AppConfig {
@@ -235,6 +248,9 @@ function currentConfigSnapshot(): AppConfig {
     cloudProvider: cloudProvider(),
     cloudEndpoint: cloudEndpoint(),
     cloudApiKey: cloudApiKey(),
+    iflytekEndpoint: iflytekEndpoint(),
+    iflytekApiKey: iflytekApiKey(),
+    iflytekApiSecret: iflytekApiSecret(),
   };
 }
 
@@ -312,6 +328,10 @@ export function updateSearchQuery(value: string) {
 
 export async function startRecording(simulateInput = false) {
   if (recState() !== "idle") return;
+  if (asrMode() === "cloud" && !cloudProviderSupported()) {
+    showToast("此版本不支持所选的云端转写服务");
+    return;
+  }
   if (audioTestActive()) {
     await stopAudioTest();
   }
@@ -319,6 +339,7 @@ export async function startRecording(simulateInput = false) {
     const now = new Date();
     const hh = String(now.getHours()).padStart(2, "0");
     const mm = String(now.getMinutes()).padStart(2, "0");
+    const optional = usesOptionalCloudProvider();
     const created = await EchoNative.startSession({
       title: `实时录音 ${hh}:${mm}`,
       sourceType: inputSource(),
@@ -328,8 +349,9 @@ export async function startRecording(simulateInput = false) {
       localModel: localModel(),
       vadSilenceMs: vadSilenceMs(),
       cloudProvider: cloudProvider(),
-      cloudEndpoint: cloudEndpoint(),
-      cloudApiKey: cloudApiKey(),
+      cloudEndpoint: optional ? iflytekEndpoint() : cloudEndpoint(),
+      cloudApiKey: optional ? iflytekApiKey() : cloudApiKey(),
+      cloudApiSecret: optional ? iflytekApiSecret() : undefined,
       simulateInput,
     });
     sessions.update((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
@@ -731,10 +753,12 @@ export async function stopAudioTest() {
 export async function testCloudAsr() {
   cloudTestStatus.set("正在连接...");
   try {
+    const optional = usesOptionalCloudProvider();
     const res = await EchoNative.testCloudConnection(
       cloudProvider(),
-      cloudEndpoint(),
-      cloudApiKey(),
+      optional ? iflytekEndpoint() : cloudEndpoint(),
+      optional ? iflytekApiKey() : cloudApiKey(),
+      optional ? iflytekApiSecret() : undefined,
     );
     cloudTestStatus.set(res.message);
     showToast(res.message);
@@ -757,6 +781,7 @@ export async function initApp(): Promise<void> {
     applyConfigToSignals(init.config);
     devices.set(init.devices);
     systemAudioStatus.set(init.systemAudioStatus);
+    optionalCloudProvider.set(init.optionalCloudProvider ?? null);
     storageStats.set(init.storage);
     localModels.set(await EchoNative.listLocalModels());
 

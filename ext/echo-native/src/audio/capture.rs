@@ -51,6 +51,7 @@ impl StreamThread {
 pub struct RecordingController {
     pub session_id: String,
     pub codec: String,
+    pub asr_engine: String,
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<WorkerCmd>,
@@ -80,6 +81,7 @@ impl RecordingController {
             .unwrap_or_else(|| "FunASR WS".to_owned());
         let cloud_endpoint = req.cloud_endpoint.clone().unwrap_or_default();
         let cloud_api_key = req.cloud_api_key.clone().unwrap_or_default();
+        let cloud_api_secret = req.cloud_api_secret.clone().unwrap_or_default();
         let source_type = req.source_type.clone().unwrap_or_else(|| "mic".to_owned());
         let mic_device = req
             .mic_device
@@ -106,7 +108,6 @@ impl RecordingController {
             (false, mic_device.clone())
         };
 
-        let writer = SessionAudioWriter::create(data_dir, &session_id)?;
         let paused = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
 
@@ -175,18 +176,33 @@ impl RecordingController {
             }
         });
 
-        let inner_asr: Box<dyn AsrEngine> = if asr_mode == "cloud" {
-            Box::new(CloudWsAsrEngine::new(
-                cloud_provider,
+        let (mut inner_asr, asr_engine): (Box<dyn AsrEngine>, String) = if asr_mode == "cloud" {
+            let warning_emitter = emitter.clone();
+            let warning_session = session_id.clone();
+            let engine = CloudWsAsrEngine::new(
+                cloud_provider.clone(),
                 cloud_endpoint,
                 cloud_api_key,
+                cloud_api_secret,
                 asr_sink.clone(),
-            ))
+                Arc::new(move |message| {
+                    emit_session_state(
+                        &warning_emitter,
+                        &warning_session,
+                        "warning",
+                        Some(message),
+                    );
+                }),
+            );
+            (Box::new(engine), cloud_provider)
         } else {
-            create_local_asr_engine(data_dir, &local_model, vad_silence_ms, asr_sink.clone())
+            let (engine, name) =
+                create_local_asr_engine(data_dir, &local_model, vad_silence_ms, asr_sink.clone());
+            (engine, name.to_owned())
         };
-        let mut asr: Box<dyn AsrEngine> = Box::new(AsyncAsrWorker::spawn(inner_asr)?);
-        asr.start(TARGET_SAMPLE_RATE)?;
+        inner_asr.start(TARGET_SAMPLE_RATE)?;
+        let writer = SessionAudioWriter::create(data_dir, &session_id)?;
+        let asr: Box<dyn AsrEngine> = Box::new(AsyncAsrWorker::spawn(inner_asr)?);
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let worker_join = spawn_processing_worker(
@@ -222,6 +238,7 @@ impl RecordingController {
         Ok(Self {
             session_id,
             codec,
+            asr_engine,
             paused,
             stopped,
             cmd_tx,

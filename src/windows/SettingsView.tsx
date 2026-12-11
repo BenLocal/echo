@@ -1,6 +1,6 @@
-import { Clipboard, Scroll, Text, View, signal, type JSX } from "nsh";
+import { Clipboard, Scroll, Text, View, effect, signal, type JSX } from "nsh";
 import { Button, Input, Slider, Switch } from "nsh/base";
-import type { AudioDeviceDto, LocalModelDto } from "echo-native";
+import { EchoNative, type AudioDeviceDto, type LocalModelDto } from "echo-native";
 import { SvgIcon, type IconName } from "../components/Icons";
 import {
   asrMode,
@@ -15,9 +15,11 @@ import {
   audioTestWarningBadge,
   audioTestWarningMessage,
   autoLaunch,
+  builtinCloudProviders,
   cloudApiKey,
   cloudEndpoint,
   cloudProvider,
+  cloudProviderSupported,
   cloudTestStatus,
   colors,
   devices,
@@ -28,14 +30,19 @@ import {
   hudSize,
   hudSolid,
   inputSource,
+  iflytekApiKey,
+  iflytekApiSecret,
+  iflytekEndpoint,
   keepInBackground,
   localModel,
   localModels,
   micDevice,
   openDataFolder,
+  optionalCloudProvider,
   pendingCaptionColor,
   persistConfig,
   rebuildFts,
+  recSessionId,
   settingsOpen,
   settingsTab,
   showToast,
@@ -46,6 +53,7 @@ import {
   testCloudAsr,
   theme,
   toggleAutoLaunch,
+  usesOptionalCloudProvider,
   vadSilenceMs,
   type HudSize,
   type SettingsTab,
@@ -676,6 +684,52 @@ function AudioPane() {
 
 function AsrPane() {
   const showKey = signal(false);
+  const providerOptions = () => {
+    const optional = optionalCloudProvider();
+    const names = optional ? [...builtinCloudProviders, optional] : builtinCloudProviders;
+    return names.map((name) => ({ value: name, label: name }));
+  };
+  const runningEngine = signal<{ sessionId: string; name: string } | null>(null);
+  const engineStatusAvailable = typeof EchoNative.getRecordingAsrEngine === "function";
+
+  effect(() => {
+    const sessionId = recSessionId();
+    if (!sessionId || !engineStatusAvailable) return;
+
+    void EchoNative.getRecordingAsrEngine(sessionId)
+      .catch(() => null)
+      .then((name) => {
+        if (recSessionId() === sessionId) {
+          runningEngine.set({ sessionId, name: name ?? "引擎状态不可用" });
+        }
+      });
+  });
+
+  const engineName = () => {
+    const sessionId = recSessionId();
+    if (sessionId) {
+      if (!engineStatusAvailable) return "引擎状态不可用";
+      const engine = runningEngine();
+      return engine?.sessionId === sessionId ? engine.name : "正在读取引擎…";
+    }
+    if (asrMode() === "cloud") {
+      return cloudProviderSupported() ? cloudProvider() : `${cloudProvider()}（不可用）`;
+    }
+    const model = localModels().find((item) => item.id === localModel());
+    if (!model) return "正在检测本地模型…";
+    return model.downloaded ? model.name : "VAD 回退（仅检测语音）";
+  };
+
+  const cloudInputStyle = () => ({
+    height: 32,
+    paddingHorizontal: 10,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: colors().border,
+    backgroundColor: colors().surface,
+    color: colors().fg,
+    fontSize: 12.5,
+  });
 
   return (
     <View style={{ gap: 22 }}>
@@ -687,6 +741,12 @@ function AsrPane() {
       </View>
 
       <View>
+        <SettingsRow label="当前转写引擎" desc={recSessionId() ? "本次录音" : "下次录音使用"}>
+          <Text testID="current-asr-engine" style={{ fontSize: 13, fontWeight: "600", color: colors().fg }}>
+            {engineName()}
+          </Text>
+        </SettingsRow>
+
         <SettingsRow label="转写引擎模式" desc="本地离线零外传，或连接云端实时 WebSocket">
           <SegmentedGroup<"local" | "cloud">
             current={() => asrMode()}
@@ -790,99 +850,107 @@ function AsrPane() {
       <If when={asrMode() === "cloud"}>
         {() => (
           <View style={{ gap: 12 }}>
-            <SettingsRow label="云端服务商" desc="支持 FunASR 或 Deepgram Nova-2 WebSocket 协议">
+            <SettingsRow label="云端服务商" desc={cloudProviderSupported() ? "选择实时转写服务" : "所选服务不可用，请选择其他服务"}>
               <SegmentedGroup<string>
                 current={() => cloudProvider()}
                 onSelect={(val) => {
-                  cloudProvider.set(val);
+                  showKey.set(false);
+                  cloudTestStatus.set(null);
                   void persistConfig({ cloudProvider: val });
                 }}
-                options={[
-                  { value: "FunASR WS", label: "FunASR WS" },
-                  { value: "Deepgram WS", label: "Deepgram WS" },
-                ]}
+                options={providerOptions()}
               />
             </SettingsRow>
 
             <View style={{ gap: 6 }}>
-              <Text style={{ fontSize: 12, color: colors().fgSecondary }}>WebSocket Endpoint</Text>
+              <Text style={{ fontSize: 12, color: colors().fgSecondary }}>WebSocket 地址</Text>
               <Input
-                value={cloudEndpoint()}
-                placeholder="wss://api.deepgram.com/v1/listen"
+                accessibilityLabel="转写 WebSocket 地址"
+                disabled={!cloudProviderSupported()}
+                value={usesOptionalCloudProvider() ? iflytekEndpoint() : cloudEndpoint()}
+                placeholder={usesOptionalCloudProvider() ? "ws://主机:端口" : "wss://api.deepgram.com/v1/listen"}
                 onChange={({ value }) => {
-                  cloudEndpoint.set(value);
-                  void persistConfig({ cloudEndpoint: value });
+                  cloudTestStatus.set(null);
+                  void persistConfig(usesOptionalCloudProvider() ? { iflytekEndpoint: value } : { cloudEndpoint: value });
                 }}
-                style={{
-                  height: 32,
-                  paddingHorizontal: 10,
-                  borderRadius: 6,
-                  borderWidth: 1,
-                  borderColor: colors().border,
-                  backgroundColor: colors().surface,
-                  color: colors().fg,
-                  fontSize: 12.5,
-                }}
+                style={cloudInputStyle()}
               />
             </View>
 
-            <View style={{ gap: 6 }}>
-              <Text style={{ fontSize: 12, color: colors().fgSecondary }}>API Key</Text>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                <Input
-                  masked={!showKey()}
-                  value={cloudApiKey()}
-                  placeholder="可选（FunASR 内网可留空）"
-                  onChange={({ value }) => {
-                    cloudApiKey.set(value);
-                    void persistConfig({ cloudApiKey: value });
-                  }}
-                  style={{
-                    flex: 1,
-                    height: 32,
-                    paddingHorizontal: 10,
-                    borderRadius: 6,
-                    borderWidth: 1,
-                    borderColor: colors().border,
-                    backgroundColor: colors().surface,
-                    color: colors().fg,
-                    fontSize: 12.5,
-                  }}
-                />
-                <Button
-                  accessibilityLabel="切换密钥可见性"
-                  onPress={() => showKey.set(!showKey())}
-                  style={{
-                    width: 32,
-                    height: 32,
-                    borderRadius: 6,
-                    borderWidth: 1,
-                    borderColor: colors().border,
-                    backgroundColor: colors().surface,
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                  hoverStyle={{ backgroundColor: colors().surfaceHover }}
-                >
-                  <SvgIcon name="eye" size={14} color={() => colors().muted} />
-                </Button>
-                <Button
-                  onPress={() => void testCloudAsr()}
-                  style={{
-                    height: 32,
-                    paddingHorizontal: 12,
-                    borderRadius: 6,
-                    borderWidth: 1,
-                    borderColor: colors().border,
-                    backgroundColor: colors().surfaceElevated,
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                  hoverStyle={{ backgroundColor: colors().surfaceHover }}
-                >
-                  <Text style={{ fontSize: 12, color: colors().fg }}>测试连接</Text>
-                </Button>
-              </View>
+            <If when={cloudProviderSupported()}>
+              {() => (
+                <View style={{ gap: 6 }}>
+                  <Text style={{ fontSize: 12, color: colors().fgSecondary }}>API Key</Text>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <Input
+                      accessibilityLabel="转写 API Key"
+                      masked={!showKey()}
+                      value={usesOptionalCloudProvider() ? iflytekApiKey() : cloudApiKey()}
+                      placeholder={usesOptionalCloudProvider() ? "填写服务的 API Key" : "可选（FunASR 内网可留空）"}
+                      onChange={({ value }) => {
+                        cloudTestStatus.set(null);
+                        void persistConfig(usesOptionalCloudProvider() ? { iflytekApiKey: value } : { cloudApiKey: value });
+                      }}
+                      style={{ ...cloudInputStyle(), flex: 1 }}
+                    />
+                    <Button
+                      accessibilityLabel="切换密钥可见性"
+                      onPress={() => showKey.set(!showKey())}
+                      style={{
+                        width: 32,
+                        height: 32,
+                        borderRadius: 6,
+                        borderWidth: 1,
+                        borderColor: colors().border,
+                        backgroundColor: colors().surface,
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                      hoverStyle={{ backgroundColor: colors().surfaceHover }}
+                    >
+                      <SvgIcon name="eye" size={14} color={() => colors().muted} />
+                    </Button>
+                  </View>
+                  <If when={usesOptionalCloudProvider()}>
+                    {() => (
+                      <>
+                        <Text style={{ fontSize: 12, color: colors().fgSecondary }}>API Secret</Text>
+                        <Input
+                          accessibilityLabel="转写 API Secret"
+                          masked={!showKey()}
+                          value={iflytekApiSecret()}
+                          placeholder="填写服务的签名密钥"
+                          onChange={({ value }) => {
+                            cloudTestStatus.set(null);
+                            void persistConfig({ iflytekApiSecret: value });
+                          }}
+                          style={cloudInputStyle()}
+                        />
+                      </>
+                    )}
+                  </If>
+                </View>
+              )}
+            </If>
+
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Button
+                onPress={() => void testCloudAsr()}
+                disabled={!cloudProviderSupported()}
+                style={{
+                  height: 32,
+                  paddingHorizontal: 12,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: colors().border,
+                  backgroundColor: colors().surfaceElevated,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+                hoverStyle={{ backgroundColor: colors().surfaceHover }}
+              >
+                <Text style={{ fontSize: 12, color: colors().fg }}>测试连接</Text>
+              </Button>
               <If when={Boolean(cloudTestStatus())}>
                 {() => (
                   <Text style={{ fontSize: 11.5, color: colors().muted }}>

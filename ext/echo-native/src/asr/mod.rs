@@ -1,6 +1,11 @@
 //! Unified `AsrEngine` trait and speech-to-text pipeline abstractions.
 
 pub mod cloud;
+// The optional crate formats its own source and may be absent from this checkout.
+#[cfg(echo_iflytek)]
+#[rustfmt::skip]
+#[path = "../../../../crates/iflytek/src/lib.rs"]
+mod iflytek;
 pub mod local;
 pub mod paraformer;
 pub mod sensevoice;

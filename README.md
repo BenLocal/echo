@@ -6,7 +6,7 @@
 
 - **悬浮实时字幕条（Caption HUD）**：支持始终置顶、跨工作区显示、实时音频电平表、S/M/L 字号切换、透明/实色背景切换，以及已确定/待确定字幕分色预览与自定义配色。
 - **单场单文件录音与崩溃恢复**：通过 `cpal` 采集系统音频或麦克风，统一重采样为 16 kHz 单声道并实时写入 `.pcm.part`；结束时封装为单个 `.flac`（或 `.wav`）音频文件。若应用意外退出，下次启动会自动将未封口文件恢复并补写 `recovered` 会话。
-- **实时转写引擎**：内建基于能量与静音阈值的本地 VAD 分段引擎，并预留 SenseVoice Small / Paraformer Streaming 本地模型检测；云端模式支持 FunASR 与 Deepgram Nova-2 WebSocket 流式协议。
+- **实时转写引擎**：内建基于能量与静音阈值的本地 VAD 分段引擎，并预留 SenseVoice Small / Paraformer Streaming 本地模型检测。云端模式支持 FunASR、Deepgram Nova-2 和可选的讯飞 IST V2。
 - **波形回放与精确跳转**：由 `symphonia` 计算 136 柱形波形并支持毫秒级定位（`SeekMode::Accurate`）、点击/拖拽波形条跳转、点击字幕时间戳跳转、快进/快退 5 秒与倍速播放。
 - **全文检索与书签整理**：使用 SQLite WAL 与 FTS5 `trigram` 索引对历史转写内容全文检索（少于 3 个字符自动回退至 `LIKE` 匹配），支持按句打书签、只看书签过滤、内联重命名与关键词高亮。
 - **多格式导出与系统托盘**：支持导出 Markdown、SRT 字幕、纯文本并复制到剪贴板或保存到本地；支持暗黑/浅色主题、系统菜单栏托盘常驻与全局快捷键。
@@ -44,6 +44,12 @@ echo/
 - NSH CLI `v0.9.0+`（命令为 `nsh`，默认安装在 `~/.local/bin/nsh`）
 - Rust 工具链（支持 `edition = 2024` 的 `rustc` / `cargo`）
 - macOS 需授予麦克风权限（`NSMicrophoneUsageDescription` 已写入 `nsh.json`）；Linux 建议具备 PipeWire / ALSA 音频环境。
+
+## 配置讯飞实时转写
+
+云端转写扩展的 Rust 接口定义在 `crates/asr-provider`。
+
+本机有 `crates/iflytek` 工程时，Echo 会提供「讯飞转写」。在「设置 → 转写」切到云端模式，填写 IST V2 服务的 WebSocket 地址、API Key 和 API Secret，再点「测试连接」。地址只填写协议、主机和端口时，Echo 会补上 `/turing/v2/ist`。
 
 ## 开发、测试与打包
 

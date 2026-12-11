@@ -656,19 +656,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "echo-asr-provider"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "echo-native"
 version = "0.1.0"
 dependencies = [
  "alsa",
  "anyhow",
  "async-channel",
+ "base64 0.22.1",
  "cc",
  "cpal",
  "directories",
+ "echo-asr-provider",
  "flacenc",
  "hound",
+ "httpdate",
  "log",
  "nsh-core",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

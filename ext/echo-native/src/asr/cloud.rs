@@ -1,10 +1,11 @@
-//! Cloud streaming WebSocket ASR client (Alibaba DashScope FunASR & Deepgram Nova-2).
+//! Cloud streaming WebSocket ASR clients.
 
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use tungstenite::Message;
 use tungstenite::client::IntoClientRequest;
@@ -15,29 +16,67 @@ use crate::asr::{AsrEngine, AsrOutput, AsrSink};
 use crate::audio::resampler::f32_to_i16;
 use crate::types::CloudTestResultDto;
 
+#[cfg(echo_iflytek)]
+use echo_asr_provider::{AudioInput, CloudAsrProvider, Subtitle};
+
+#[cfg(echo_iflytek)]
+use super::iflytek::Endpoint as OptionalProvider;
+
+pub(crate) fn optional_cloud_provider() -> Option<&'static str> {
+    #[cfg(echo_iflytek)]
+    {
+        Some(OptionalProvider::NAME)
+    }
+    #[cfg(not(echo_iflytek))]
+    {
+        None
+    }
+}
+
+fn validate_provider(provider: &str) -> Result<bool> {
+    let optional = optional_cloud_provider() == Some(provider);
+    let builtin = provider.to_ascii_lowercase();
+    ensure!(
+        optional || builtin.contains("funasr") || builtin.contains("deepgram"),
+        "此版本不支持所选的云端转写服务"
+    );
+    Ok(optional)
+}
+
 enum WsCommand {
     Pcm(Vec<u8>),
     Finish,
 }
 
-/// Streaming cloud WebSocket ASR engine supporting FunASR WS and Deepgram Nova-2 WS.
+/// Streaming cloud WebSocket ASR engine.
 pub struct CloudWsAsrEngine {
     provider: String,
     endpoint: String,
     api_key: String,
+    api_secret: String,
     sink: AsrSink,
+    warn: Arc<dyn Fn(String) + Send + Sync>,
     tx: Option<Sender<WsCommand>>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl CloudWsAsrEngine {
     /// Creates a new cloud streaming engine.
-    pub fn new(provider: String, endpoint: String, api_key: String, sink: AsrSink) -> Self {
+    pub fn new(
+        provider: String,
+        endpoint: String,
+        api_key: String,
+        api_secret: String,
+        sink: AsrSink,
+        warn: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Self {
         Self {
             provider,
             endpoint,
             api_key,
+            api_secret,
             sink,
+            warn,
             tx: None,
             worker: None,
         }
@@ -46,10 +85,25 @@ impl CloudWsAsrEngine {
 
 impl AsrEngine for CloudWsAsrEngine {
     fn start(&mut self, sample_rate: u32) -> Result<()> {
+        let optional = validate_provider(&self.provider)?;
+        #[cfg(echo_iflytek)]
+        let optional_provider = optional
+            .then(|| {
+                OptionalProvider::configure(
+                    &self.endpoint,
+                    &self.api_key,
+                    &self.api_secret,
+                    sample_rate,
+                )
+            })
+            .transpose()?;
+        #[cfg(not(echo_iflytek))]
+        let _ = &self.api_secret;
         let endpoint = normalize_endpoint(&self.provider, &self.endpoint, sample_rate);
         let api_key = self.api_key.clone();
         let provider = self.provider.clone();
         let sink = self.sink.clone();
+        let warn = self.warn.clone();
 
         let (tx, rx) = mpsc::channel::<WsCommand>();
         self.tx = Some(tx);
@@ -57,10 +111,19 @@ impl AsrEngine for CloudWsAsrEngine {
         let handle = thread::Builder::new()
             .name("echo-cloud-asr".to_owned())
             .spawn(move || {
-                if let Err(err) =
+                let run = || {
+                    #[cfg(echo_iflytek)]
+                    if let Some(provider) = optional_provider {
+                        return run_optional_provider(provider, rx, &sink);
+                    }
                     run_ws_loop(&provider, &endpoint, &api_key, sample_rate, rx, &sink)
-                {
+                };
+                let result = run();
+                if let Err(err) = result {
                     log::warn!("cloud ASR session ended with error: {err}");
+                    if optional {
+                        warn(format!("{provider}失败：{err}"));
+                    }
                 }
             })?;
         self.worker = Some(handle);
@@ -87,6 +150,50 @@ impl AsrEngine for CloudWsAsrEngine {
         }
         Ok(())
     }
+}
+
+impl Drop for CloudWsAsrEngine {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+#[cfg(echo_iflytek)]
+fn run_optional_provider(
+    provider: impl CloudAsrProvider,
+    rx: mpsc::Receiver<WsCommand>,
+    sink: &AsrSink,
+) -> Result<()> {
+    provider.run(
+        || match rx.try_recv() {
+            Ok(WsCommand::Pcm(pcm)) => AudioInput::Pcm(pcm),
+            Ok(WsCommand::Finish) | Err(mpsc::TryRecvError::Disconnected) => AudioInput::Finish,
+            Err(mpsc::TryRecvError::Empty) => AudioInput::Pending,
+        },
+        |Subtitle {
+             utterance_id,
+             text,
+             start_ms,
+             end_ms,
+             is_final,
+         }| {
+            sink(if is_final {
+                AsrOutput::Final {
+                    utterance_id,
+                    text,
+                    start_ms,
+                    end_ms,
+                }
+            } else {
+                AsrOutput::Interim {
+                    utterance_id,
+                    text,
+                    start_ms,
+                    end_ms,
+                }
+            });
+        },
+    )
 }
 
 fn normalize_endpoint(provider: &str, endpoint: &str, sample_rate: u32) -> String {
@@ -313,10 +420,28 @@ fn parse_cloud_message(
 }
 
 /// Tests WebSocket TLS/handshake connectivity to the configured cloud ASR endpoint.
-pub fn test_cloud_connection(provider: &str, endpoint: &str, api_key: &str) -> CloudTestResultDto {
-    let url = normalize_endpoint(provider, endpoint, 16_000);
+pub fn test_cloud_connection(
+    provider: &str,
+    endpoint: &str,
+    api_key: &str,
+    api_secret: &str,
+) -> CloudTestResultDto {
     let started = Instant::now();
-    match try_handshake(provider, &url, api_key) {
+    let result = validate_provider(provider).and_then(|optional| {
+        #[cfg(echo_iflytek)]
+        if optional {
+            return OptionalProvider::configure(endpoint, api_key, api_secret, 16_000)
+                .and_then(|provider| provider.test());
+        }
+        #[cfg(not(echo_iflytek))]
+        let _ = (optional, api_secret);
+        try_handshake(
+            provider,
+            &normalize_endpoint(provider, endpoint, 16_000),
+            api_key,
+        )
+    });
+    match result {
         Ok(()) => CloudTestResultDto {
             ok: true,
             latency_ms: started.elapsed().as_millis() as u32,
@@ -339,4 +464,16 @@ fn try_handshake(provider: &str, url: &str, api_key: &str) -> Result<()> {
     let (mut socket, _) = tungstenite::connect(req)?;
     let _ = socket.close(None);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_provider_is_rejected_before_connecting() {
+        let result = test_cloud_connection("unavailable local provider", "invalid-url", "", "");
+        assert!(!result.ok);
+        assert!(result.message.contains("此版本不支持"));
+    }
 }

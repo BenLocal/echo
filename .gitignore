@@ -28,4 +28,5 @@ rustc-ice-*.txt
 package/
 node_modules/
 third_party/
+/crates/iflytek/
 .DS_Store

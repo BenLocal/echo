@@ -33,12 +33,18 @@ pub struct AppConfig {
     pub local_model: String,
     /// VAD silence duration in milliseconds before finalizing a segment (400..1500).
     pub vad_silence_ms: u32,
-    /// Cloud streaming ASR provider (`"FunASR WS"` or `"Deepgram WS"`).
+    /// Cloud streaming ASR provider selected in Settings.
     pub cloud_provider: String,
     /// Cloud streaming WebSocket endpoint URL.
     pub cloud_endpoint: String,
     /// Cloud streaming API key or token.
     pub cloud_api_key: String,
+    /// NVR-APP IST WebSocket endpoint, kept separate from the other providers.
+    pub iflytek_endpoint: Option<String>,
+    /// Optional legacy IST V2 API key.
+    pub iflytek_api_key: Option<String>,
+    /// Optional legacy IST V2 signing secret.
+    pub iflytek_api_secret: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -60,6 +66,9 @@ impl Default for AppConfig {
             cloud_provider: "FunASR WS".to_owned(),
             cloud_endpoint: "wss://dashscope.aliyuncs.com/api-ws/v1/inference".to_owned(),
             cloud_api_key: String::new(),
+            iflytek_endpoint: None,
+            iflytek_api_key: None,
+            iflytek_api_secret: None,
         }
     }
 }
@@ -270,6 +279,8 @@ pub struct InitResultDto {
     pub devices: Vec<AudioDeviceDto>,
     /// Human-readable status of system audio loopback support on this OS.
     pub system_audio_status: String,
+    /// Name supplied by the optional cloud provider when it is available.
+    pub optional_cloud_provider: Option<String>,
 }
 
 /// Parameters for starting a new recording session.
@@ -296,6 +307,8 @@ pub struct StartSessionRequest {
     pub cloud_endpoint: Option<String>,
     /// Optional cloud API key override.
     pub cloud_api_key: Option<String>,
+    /// Optional legacy IST V2 signing secret override.
+    pub cloud_api_secret: Option<String>,
     /// When `true`, synthesize deterministic simulated test audio/ASR input instead of opening hardware mic (used in headless tests).
     pub simulate_input: Option<bool>,
 }

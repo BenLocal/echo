@@ -17,7 +17,7 @@ use nsh_core::file_dialog::{FileFilter, SaveDialog};
 use nsh_core::prelude::*;
 use uuid::Uuid;
 
-use crate::asr::cloud::test_cloud_connection;
+use crate::asr::cloud::{optional_cloud_provider, test_cloud_connection};
 use crate::asr::local::list_local_models;
 use crate::audio::capture::{AudioTestController, EventEmitter, RecordingController};
 use crate::audio::devices::{list_input_devices, system_audio_status};
@@ -52,7 +52,6 @@ fn runtime() -> Result<Arc<EchoRuntime>, String> {
     if let Some(rt) = RUNTIME.get() {
         return Ok(rt.clone());
     }
-
     let data_dir = resolve_data_dir().map_err(|e| e.to_string())?;
     let db = Arc::new(Database::open(&data_dir).map_err(|e| e.to_string())?);
     let config = load_config(&data_dir);
@@ -142,6 +141,7 @@ impl EchoNative {
                 storage,
                 devices,
                 system_audio_status,
+                optional_cloud_provider: optional_cloud_provider().map(str::to_owned),
             })
         })
         .await
@@ -162,8 +162,9 @@ impl EchoNative {
     pub async fn save_config(config: AppConfig) -> Result<(), String> {
         blocking(move || {
             let rt = runtime()?;
+            let mut current = rt.config.lock().unwrap();
             save_config(&rt.data_dir, &config).map_err(|e| e.to_string())?;
-            *rt.config.lock().unwrap() = config;
+            *current = config;
             Ok(())
         })
         .await
@@ -249,11 +250,15 @@ impl EchoNative {
             if merged.cloud_provider.is_none() {
                 merged.cloud_provider = Some(cfg.cloud_provider.clone());
             }
-            if merged.cloud_endpoint.is_none() {
-                merged.cloud_endpoint = Some(cfg.cloud_endpoint.clone());
-            }
-            if merged.cloud_api_key.is_none() {
-                merged.cloud_api_key = Some(cfg.cloud_api_key.clone());
+            if optional_cloud_provider()
+                .is_some_and(|name| merged.cloud_provider.as_deref() == Some(name))
+            {
+                merged.cloud_endpoint = merged.cloud_endpoint.or(cfg.iflytek_endpoint);
+                merged.cloud_api_key = merged.cloud_api_key.or(cfg.iflytek_api_key);
+                merged.cloud_api_secret = merged.cloud_api_secret.or(cfg.iflytek_api_secret);
+            } else {
+                merged.cloud_endpoint.get_or_insert(cfg.cloud_endpoint);
+                merged.cloud_api_key.get_or_insert(cfg.cloud_api_key);
             }
 
             let session_id = format!("sess_{}", Uuid::new_v4().simple());
@@ -326,6 +331,20 @@ impl EchoNative {
                     Err(err.to_string())
                 }
             }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    /// Returns the engine selected by the active recording, including any local fallback.
+    pub async fn get_recording_asr_engine(session_id: String) -> Result<Option<String>, String> {
+        blocking(move || {
+            let rt = runtime()?;
+            let recording = rt.recording.lock().unwrap();
+            Ok(recording
+                .as_ref()
+                .filter(|recording| recording.session_id == session_id)
+                .map(|recording| recording.asr_engine.clone()))
         })
         .await
         .map_err(|e| e.to_string())?
@@ -782,10 +801,18 @@ impl EchoNative {
         provider: String,
         endpoint: String,
         api_key: String,
+        api_secret: Option<String>,
     ) -> Result<CloudTestResultDto, String> {
-        blocking(move || Ok(test_cloud_connection(&provider, &endpoint, &api_key)))
-            .await
-            .map_err(|e| e.to_string())?
+        blocking(move || {
+            Ok(test_cloud_connection(
+                &provider,
+                &endpoint,
+                &api_key,
+                api_secret.as_deref().unwrap_or_default(),
+            ))
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     /// Returns local offline ASR model statuses under `<app_data_dir>/models/`.

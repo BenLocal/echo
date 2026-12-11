@@ -12,6 +12,10 @@ use crate::asr::{AsrEngine, AsrOutput, AsrSink};
 use crate::audio::resampler::TARGET_SAMPLE_RATE;
 use crate::types::LocalModelDto;
 
+const SENSEVOICE_NAME: &str = "SenseVoice Small";
+const PARAFORMER_NAME: &str = "Paraformer Streaming";
+const VAD_FALLBACK_NAME: &str = "VAD 回退（仅检测语音）";
+
 fn model_search_roots(data_dir: &Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(env_dir) = std::env::var("ECHO_ASR_MODELS_DIR") {
@@ -159,7 +163,7 @@ pub fn list_local_models(data_dir: &Path, active_model: &str) -> Vec<LocalModelD
     vec![
         LocalModelDto {
             id: "sensevoice".to_owned(),
-            name: "SenseVoice Small".to_owned(),
+            name: SENSEVOICE_NAME.to_owned(),
             description: "离线模型实时纠错 · 内置标点 (Silero VAD + SenseVoice)".to_owned(),
             size_label: "228 MB".to_owned(),
             downloaded: sv_assets.is_some(),
@@ -168,7 +172,7 @@ pub fn list_local_models(data_dir: &Path, active_model: &str) -> Vec<LocalModelD
         },
         LocalModelDto {
             id: "paraformer".to_owned(),
-            name: "Paraformer Streaming".to_owned(),
+            name: PARAFORMER_NAME.to_owned(),
             description: "原生流式连续转写 · 低延迟无额外标点模型".to_owned(),
             size_label: "195 MB".to_owned(),
             downloaded: pf_assets.is_some(),
@@ -187,13 +191,13 @@ pub fn create_local_asr_engine(
     model_id: &str,
     vad_silence_ms: u32,
     sink: AsrSink,
-) -> Box<dyn AsrEngine> {
+) -> (Box<dyn AsrEngine>, &'static str) {
     if model_id == "paraformer" {
         if let Some(assets) = resolve_paraformer_assets(data_dir) {
             match ParaformerStreamingEngine::new(assets, vad_silence_ms, sink.clone()) {
                 Ok(engine) => {
                     log::info!("ASR: using Paraformer native streaming engine");
-                    return Box::new(engine);
+                    return (Box::new(engine), PARAFORMER_NAME);
                 }
                 Err(e) => {
                     log::warn!("ASR: Paraformer init failed, falling back to VAD: {e:#}");
@@ -204,7 +208,7 @@ pub fn create_local_asr_engine(
         match SenseVoiceStreamingEngine::new(assets, vad_silence_ms, sink.clone()) {
             Ok(engine) => {
                 log::info!("ASR: using SenseVoice real-time streaming-with-correction engine");
-                return Box::new(engine);
+                return (Box::new(engine), SENSEVOICE_NAME);
             }
             Err(e) => {
                 log::warn!("ASR: SenseVoice init failed, falling back to VAD: {e:#}");
@@ -213,12 +217,15 @@ pub fn create_local_asr_engine(
     }
 
     log::info!("ASR: local models unavailable for {model_id}, using energy VAD fallback");
-    Box::new(LocalVadAsrEngine::new(
-        data_dir,
-        model_id,
-        vad_silence_ms,
-        sink,
-    ))
+    (
+        Box::new(LocalVadAsrEngine::new(
+            data_dir,
+            model_id,
+            vad_silence_ms,
+            sink,
+        )),
+        VAD_FALLBACK_NAME,
+    )
 }
 
 /// Lightweight energy-VAD fallback engine used when local sherpa-onnx model weights are absent.
