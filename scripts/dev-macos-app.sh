@@ -82,7 +82,7 @@ if [[ ! -x "$APP_BIN" || "$HOST_BIN" -nt "$APP_BIN" || ! -f "$PLIST" ]]; then
 		<string>MacOSX</string>
 	</array>
 	<key>LSMinimumSystemVersion</key>
-	<string>14.0</string>
+	<string>14.2</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSPrincipalClass</key>
@@ -91,6 +91,8 @@ if [[ ! -x "$APP_BIN" || "$HOST_BIN" -nt "$APP_BIN" || ! -f "$PLIST" ]]; then
 	<string>AppIcon</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Echo 需要访问麦克风以录制音频并生成实时字幕。</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Echo 需要录制系统播放的音频，以转写电脑声音并消除麦克风中的回声。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Echo 使用语音识别以生成实时字幕。</string>
 </dict>

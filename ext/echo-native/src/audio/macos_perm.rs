@@ -45,6 +45,7 @@ struct EchoMacosAudioDiag {
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn echo_macos_mic_auth_status() -> i32;
+    fn echo_macos_system_audio_capture_status() -> i32;
     fn echo_macos_request_mic_access() -> i32;
     fn echo_macos_inspect_input_device(
         device_name: *const std::ffi::c_char,
@@ -129,6 +130,15 @@ pub fn ensure_mic_permission() -> MicPermission {
     #[cfg(not(target_os = "macos"))]
     {
         MicPermission::Authorized
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn check_system_audio_capture() -> anyhow::Result<()> {
+    match unsafe { echo_macos_system_audio_capture_status() } {
+        1 => Ok(()),
+        0 => anyhow::bail!("macOS 原生系统音频回环需要 14.6 或更新版本"),
+        _ => anyhow::bail!("系统音频授权需要从 Echo.app 或 make dev-app 启动"),
     }
 }
 

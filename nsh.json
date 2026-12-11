@@ -21,7 +21,9 @@
   },
   "macos": {
     "infoPlist": {
+      "LSMinimumSystemVersion": "14.2",
       "NSMicrophoneUsageDescription": "Echo 需要访问麦克风以录制音频并生成实时字幕。",
+      "NSAudioCaptureUsageDescription": "Echo 需要录制系统播放的音频，以转写电脑声音并消除麦克风中的回声。",
       "NSSpeechRecognitionUsageDescription": "Echo 使用语音识别以生成实时字幕。"
     },
     "entitlements": {

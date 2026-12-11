@@ -26,6 +26,14 @@ int echo_macos_has_mic_usage_desc(void) {
     return 0;
 }
 
+int echo_macos_system_audio_capture_status(void) {
+    if (@available(macOS 14.6, *)) {
+        id val = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSAudioCaptureUsageDescription"];
+        return [val isKindOfClass:[NSString class]] && [(NSString *)val length] > 0 ? 1 : -1;
+    }
+    return 0;
+}
+
 int echo_macos_request_mic_access(void) {
     AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
     if (status == AVAuthorizationStatusAuthorized) {

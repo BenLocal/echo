@@ -525,7 +525,7 @@ fn try_open_cpal_output(
     let host = cpal::default_host();
     let device = host.default_output_device()?;
     let supported = device.default_output_config().ok()?;
-    let out_rate = supported.sample_rate().0 as f64;
+    let out_rate = f64::from(supported.sample_rate());
     let out_channels = supported.channels() as usize;
     let sample_format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
@@ -570,7 +570,7 @@ fn try_open_cpal_output(
             let f = fill_buffer;
             device
                 .build_output_stream(
-                    &config,
+                    config,
                     move |data: &mut [f32], _| {
                         f(data.len(), &mut |i, s| data[i] = s);
                     },
@@ -583,7 +583,7 @@ fn try_open_cpal_output(
             let f = fill_buffer;
             device
                 .build_output_stream(
-                    &config,
+                    config,
                     move |data: &mut [i16], _| {
                         f(data.len(), &mut |i, s| {
                             data[i] = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
@@ -598,7 +598,7 @@ fn try_open_cpal_output(
             let f = fill_buffer;
             device
                 .build_output_stream(
-                    &config,
+                    config,
                     move |data: &mut [u16], _| {
                         f(data.len(), &mut |i, s| {
                             data[i] = ((s.clamp(-1.0, 1.0) * 32767.0) + 32768.0) as u16;

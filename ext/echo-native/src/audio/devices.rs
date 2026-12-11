@@ -4,6 +4,24 @@ use cpal::traits::{DeviceTrait, HostTrait};
 
 use crate::types::AudioDeviceDto;
 
+pub(super) fn device_name(device: &cpal::Device) -> Option<String> {
+    device.description().ok().map(|desc| desc.name().to_owned())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn macos_loopback_device(host: &cpal::Host) -> anyhow::Result<cpal::Device> {
+    super::macos_perm::check_system_audio_capture()?;
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| anyhow::anyhow!("没有默认播放设备"))?;
+    // CPAL opens the physical input when the same device has input channels.
+    anyhow::ensure!(
+        !device.supports_input(),
+        "默认输出设备同时提供输入通道，CPAL 无法为它打开系统回环"
+    );
+    Ok(device)
+}
+
 pub(super) fn is_monitor_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     ["monitor", "loopback", "blackhole", "soundflower"]
@@ -14,14 +32,12 @@ pub(super) fn is_monitor_name(name: &str) -> bool {
 /// Enumerates available audio input devices (including Linux monitor sources when present).
 pub fn list_input_devices() -> Vec<AudioDeviceDto> {
     let host = cpal::default_host();
-    let default_name = host.default_input_device().and_then(|d| d.name().ok());
+    let default_name = host.default_input_device().as_ref().and_then(device_name);
 
     let mut devices = Vec::new();
     if let Ok(iter) = host.input_devices() {
         for (idx, dev) in iter.enumerate() {
-            let name = dev
-                .name()
-                .unwrap_or_else(|_| format!("Input Device {}", idx + 1));
+            let name = device_name(&dev).unwrap_or_else(|| format!("Input Device {}", idx + 1));
             let is_monitor = is_monitor_name(&name);
             let is_default = default_name.as_deref() == Some(name.as_str());
             devices.push(AudioDeviceDto {
@@ -56,10 +72,13 @@ pub fn system_audio_status(devices: &[AudioDeviceDto]) -> String {
     }
     #[cfg(target_os = "macos")]
     {
-        if devices.iter().any(|d| d.is_monitor) {
-            return "已检测到虚拟 loopback 音频设备".to_owned();
+        match macos_loopback_device(&cpal::default_host()) {
+            Ok(_) => "可使用 macOS 系统音频回环，录制时需要授权".to_owned(),
+            Err(_) if devices.iter().any(|d| d.is_monitor) => {
+                "已检测到虚拟 loopback 音频设备".to_owned()
+            }
+            Err(err) => format!("{err}，未检测到可用的虚拟输入"),
         }
-        "未检测到 BlackHole / Loopback 虚拟输入".to_owned()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

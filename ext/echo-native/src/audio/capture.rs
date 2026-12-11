@@ -15,6 +15,7 @@ use crate::asr::local::create_local_asr_engine;
 use crate::asr::worker::AsyncAsrWorker;
 use crate::asr::{AsrEngine, AsrOutput, AsrSink};
 use crate::audio::denoise::{MicDenoiser, mix_system_audio};
+use crate::audio::devices::device_name;
 use crate::audio::echo_cancel::EchoCanceller;
 use crate::audio::macos_perm::{
     MicPermission, diagnose_silent_input, ensure_mic_permission, inspect_input_hardware,
@@ -183,7 +184,8 @@ impl RecordingController {
             };
             let resolved_name = resolve_input_device(&cpal::default_host(), &mic_device)
                 .ok()
-                .and_then(|d| d.name().ok())
+                .as_ref()
+                .and_then(device_name)
                 .unwrap_or_else(|| mic_device.clone());
             (bare, resolved_name)
         } else {
@@ -533,7 +535,7 @@ fn resolve_input_device(host: &cpal::Host, mic_device: &str) -> Result<cpal::Dev
             .context("未找到可用的系统默认麦克风设备")
     } else {
         host.input_devices()?
-            .find(|d| d.name().ok().as_deref() == Some(mic_device))
+            .find(|d| device_name(d).as_deref() == Some(mic_device))
             .or_else(|| host.default_input_device())
             .context("未找到指定的麦克风输入设备")
     }
@@ -569,13 +571,12 @@ impl AudioTestController {
 
         let host = cpal::default_host();
         let device = resolve_input_device(&host, mic_device)?;
-        let device_name = device
-            .name()
-            .unwrap_or_else(|_| "System Default Microphone".to_owned());
+        let device_name =
+            device_name(&device).unwrap_or_else(|| "System Default Microphone".to_owned());
         let supported = device
             .default_input_config()
             .context("无法读取音频输入设备默认配置")?;
-        let sample_rate = supported.sample_rate().0;
+        let sample_rate = supported.sample_rate();
         let channels = supported.channels();
         let initial_issue = inspect_input_hardware(&device_name);
 
@@ -726,7 +727,7 @@ fn open_cpal_streams(
             Ok(playback) => Some(playback),
             Err(err) => {
                 log::warn!("Playback reference unavailable: {err:#}");
-                warn(format!("未能采集系统播放，本次只录制麦克风：{err}"));
+                warn(format!("未能采集系统播放，本次只录制麦克风：{err:#}"));
                 None
             }
         }
@@ -774,21 +775,26 @@ fn open_playback_reference(
         Ok(monitor) => return Ok(PlaybackReference::Monitor(monitor)),
         Err(err) => anyhow::Error::new(err).context("无法打开 PipeWire / PulseAudio 播放监视流"),
     };
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let native_error = match (|| {
+        #[cfg(target_os = "macos")]
+        let device = super::devices::macos_loopback_device(host)?;
+        #[cfg(target_os = "windows")]
         let device = host.default_output_device().context("没有默认播放设备")?;
         let config = device.default_output_config()?;
         open_loopback_stream(&device, config, stopped, streams)
     })() {
         Ok(playback) => return Ok(playback),
-        Err(err) => err.context("无法打开 WASAPI 系统回环输入"),
+        Err(err) => err.context("无法打开系统音频回环"),
     };
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     let native_error = anyhow::anyhow!("未找到可用的 BlackHole / Loopback 虚拟输入");
 
-    let mic_name = mic.name().ok();
+    let mic_name = device_name(mic);
     for device in host.input_devices()? {
-        let Ok(name) = device.name() else { continue };
+        let Some(name) = device_name(&device) else {
+            continue;
+        };
         if Some(&name) == mic_name.as_ref() || !super::devices::is_monitor_name(&name) {
             continue;
         }
@@ -845,7 +851,7 @@ fn build_configured_input_stream(
     stopped: Arc<AtomicBool>,
     mut on_pcm: impl FnMut(Vec<f32>, bool) + Send + 'static,
 ) -> Result<cpal::Stream> {
-    let sample_rate = supported.sample_rate().0;
+    let sample_rate = supported.sample_rate();
     let channels = supported.channels() as usize;
     let sample_format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
@@ -866,10 +872,10 @@ fn build_configured_input_stream(
 
     let stream = match sample_format {
         cpal::SampleFormat::F32 => {
-            device.build_input_stream(&config, move |data: &[f32], _| push(data), err_fn, None)?
+            device.build_input_stream(config, move |data: &[f32], _| push(data), err_fn, None)?
         }
         cpal::SampleFormat::I16 => device.build_input_stream(
-            &config,
+            config,
             move |data: &[i16], _| {
                 let floats: Vec<f32> = data.iter().map(|&s| f32::from(s) / 32768.0).collect();
                 push(&floats);
@@ -878,7 +884,7 @@ fn build_configured_input_stream(
             None,
         )?,
         cpal::SampleFormat::U16 => device.build_input_stream(
-            &config,
+            config,
             move |data: &[u16], _| {
                 let floats: Vec<f32> = data
                     .iter()
