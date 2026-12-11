@@ -58,6 +58,7 @@ fn runtime() -> Result<Arc<EchoRuntime>, String> {
         return Ok(rt.clone());
     }
 
+    asr::init_cloud_plugins()?;
     let data_dir = resolve_data_dir().map_err(|e| e.to_string())?;
     let db = Arc::new(Database::open(&data_dir).map_err(|e| e.to_string())?);
     let config = load_config(&data_dir).map_err(|e| e.to_string())?;
@@ -810,6 +811,7 @@ impl EchoNative {
         api_secret: Option<String>,
     ) -> Result<CloudTestResultDto, String> {
         blocking(move || {
+            asr::init_cloud_plugins()?;
             Ok(test_cloud_connection(
                 &provider,
                 &endpoint,

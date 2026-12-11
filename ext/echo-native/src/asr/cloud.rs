@@ -6,6 +6,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use echo_asr_provider::{AudioInput, CloudAsrProvider, CloudAsrSession, CloudSettings, Subtitle};
 use serde_json::Value;
 use tungstenite::Message;
 use tungstenite::client::IntoClientRequest;
@@ -16,31 +17,35 @@ use crate::asr::{AsrEngine, AsrOutput, AsrSink};
 use crate::audio::resampler::f32_to_i16;
 use crate::types::CloudTestResultDto;
 
-#[cfg(echo_iflytek)]
-use echo_asr_provider::{AudioInput, CloudAsrProvider, Subtitle};
-
-#[cfg(echo_iflytek)]
-use super::iflytek::Endpoint as OptionalProvider;
-
 pub(crate) fn optional_cloud_provider() -> Option<&'static str> {
-    #[cfg(echo_iflytek)]
-    {
-        Some(OptionalProvider::NAME)
-    }
-    #[cfg(not(echo_iflytek))]
-    {
-        None
-    }
+    echo_asr_provider::providers()
+        .first()
+        .map(|provider| provider.name())
 }
 
-fn validate_provider(provider: &str) -> Result<bool> {
-    let optional = optional_cloud_provider() == Some(provider);
+fn resolve_provider(provider: &str) -> Result<Option<&'static dyn CloudAsrProvider>> {
+    let optional = echo_asr_provider::provider(provider);
     let builtin = provider.to_ascii_lowercase();
     ensure!(
-        optional || builtin.contains("funasr") || builtin.contains("deepgram"),
+        optional.is_some() || builtin.contains("funasr") || builtin.contains("deepgram"),
         "此版本不支持所选的云端转写服务"
     );
     Ok(optional)
+}
+
+fn configure_provider(
+    provider: &dyn CloudAsrProvider,
+    endpoint: &str,
+    api_key: &str,
+    api_secret: &str,
+    sample_rate: u32,
+) -> Result<Box<dyn CloudAsrSession>> {
+    let settings = CloudSettings::from([
+        ("endpoint".to_owned(), endpoint.to_owned()),
+        ("apiKey".to_owned(), api_key.to_owned()),
+        ("apiSecret".to_owned(), api_secret.to_owned()),
+    ]);
+    provider.configure(&settings, sample_rate)
 }
 
 enum WsCommand {
@@ -85,11 +90,11 @@ impl CloudWsAsrEngine {
 
 impl AsrEngine for CloudWsAsrEngine {
     fn start(&mut self, sample_rate: u32) -> Result<()> {
-        let optional = validate_provider(&self.provider)?;
-        #[cfg(echo_iflytek)]
-        let optional_provider = optional
-            .then(|| {
-                OptionalProvider::configure(
+        let optional = resolve_provider(&self.provider)?;
+        let optional_session = optional
+            .map(|provider| {
+                configure_provider(
+                    provider,
                     &self.endpoint,
                     &self.api_key,
                     &self.api_secret,
@@ -97,8 +102,6 @@ impl AsrEngine for CloudWsAsrEngine {
                 )
             })
             .transpose()?;
-        #[cfg(not(echo_iflytek))]
-        let _ = &self.api_secret;
         let endpoint = normalize_endpoint(&self.provider, &self.endpoint, sample_rate);
         let api_key = self.api_key.clone();
         let provider = self.provider.clone();
@@ -111,17 +114,13 @@ impl AsrEngine for CloudWsAsrEngine {
         let handle = thread::Builder::new()
             .name("echo-cloud-asr".to_owned())
             .spawn(move || {
-                let run = || {
-                    #[cfg(echo_iflytek)]
-                    if let Some(provider) = optional_provider {
-                        return run_optional_provider(provider, rx, &sink);
-                    }
-                    run_ws_loop(&provider, &endpoint, &api_key, sample_rate, rx, &sink)
+                let result = match optional_session {
+                    Some(session) => run_optional_provider(session, rx, &sink),
+                    None => run_ws_loop(&provider, &endpoint, &api_key, sample_rate, rx, &sink),
                 };
-                let result = run();
                 if let Err(err) = result {
                     log::warn!("cloud ASR session ended with error: {err}");
-                    if optional {
+                    if optional.is_some() {
                         warn(format!("{provider}失败：{err}"));
                     }
                 }
@@ -158,25 +157,24 @@ impl Drop for CloudWsAsrEngine {
     }
 }
 
-#[cfg(echo_iflytek)]
 fn run_optional_provider(
-    provider: impl CloudAsrProvider,
+    session: Box<dyn CloudAsrSession>,
     rx: mpsc::Receiver<WsCommand>,
     sink: &AsrSink,
 ) -> Result<()> {
-    provider.run(
-        || match rx.try_recv() {
+    session.run(
+        &mut || match rx.try_recv() {
             Ok(WsCommand::Pcm(pcm)) => AudioInput::Pcm(pcm),
             Ok(WsCommand::Finish) | Err(mpsc::TryRecvError::Disconnected) => AudioInput::Finish,
             Err(mpsc::TryRecvError::Empty) => AudioInput::Pending,
         },
-        |Subtitle {
-             utterance_id,
-             text,
-             start_ms,
-             end_ms,
-             is_final,
-         }| {
+        &mut |Subtitle {
+                  utterance_id,
+                  text,
+                  start_ms,
+                  end_ms,
+                  is_final,
+              }| {
             sink(if is_final {
                 AsrOutput::Final {
                     utterance_id,
@@ -427,14 +425,11 @@ pub fn test_cloud_connection(
     api_secret: &str,
 ) -> CloudTestResultDto {
     let started = Instant::now();
-    let result = validate_provider(provider).and_then(|optional| {
-        #[cfg(echo_iflytek)]
-        if optional {
-            return OptionalProvider::configure(endpoint, api_key, api_secret, 16_000)
+    let result = resolve_provider(provider).and_then(|optional| {
+        if let Some(optional) = optional {
+            return configure_provider(optional, endpoint, api_key, api_secret, 16_000)
                 .and_then(|provider| provider.test());
         }
-        #[cfg(not(echo_iflytek))]
-        let _ = (optional, api_secret);
         try_handshake(
             provider,
             &normalize_endpoint(provider, endpoint, 16_000),
@@ -475,5 +470,15 @@ mod tests {
         let result = test_cloud_connection("unavailable local provider", "invalid-url", "", "");
         assert!(!result.ok);
         assert!(result.message.contains("此版本不支持"));
+    }
+
+    #[cfg(echo_iflytek)]
+    #[test]
+    fn registers_the_local_plugin_and_routes_its_configuration() {
+        crate::asr::init_cloud_plugins().unwrap();
+        assert_eq!(optional_cloud_provider(), Some("讯飞转写"));
+        let result = test_cloud_connection("讯飞转写", "invalid-url", "", "");
+        assert!(!result.ok);
+        assert!(result.message.contains("讯飞"));
     }
 }

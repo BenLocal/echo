@@ -45,12 +45,6 @@ echo/
 - Rust 工具链（支持 `edition = 2024` 的 `rustc` / `cargo`）
 - macOS 需授予麦克风权限（`NSMicrophoneUsageDescription` 已写入 `nsh.json`）；Linux 建议具备 PipeWire / ALSA 音频环境。
 
-## 配置讯飞实时转写
-
-云端转写扩展的 Rust 接口定义在 `crates/asr-provider`。
-
-本机有 `crates/iflytek` 工程时，Echo 会提供「讯飞转写」。在「设置 → 转写」切到云端模式，填写 IST V2 服务的 WebSocket 地址、API Key 和 API Secret，再点「测试连接」。地址只填写协议、主机和端口时，Echo 会补上 `/turing/v2/ist`。
-
 ## 开发、测试与打包
 
 仓库根目录提供 `Makefile`，默认限制 Rust 编译并发（`JOBS=2`，即 `CARGO_BUILD_JOBS=2` 与 `RAYON_NUM_THREADS=2`），避免本地编译占满机器资源。如需调整并发数，可在命令中传入 `JOBS=4`。

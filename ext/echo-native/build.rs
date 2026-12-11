@@ -2,10 +2,16 @@ use std::path::Path;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(echo_iflytek)");
-    // Cargo resolves path dependencies even when their features are disabled.
-    let private_crate = Path::new("../../crates/iflytek");
-    println!("cargo:rerun-if-changed={}", private_crate.display());
-    if private_crate.join("src/lib.rs").is_file() {
+    let entry = Path::new("../../crates/iflytek/src/echo_asr_plugin.rs");
+    let installed = entry.is_file();
+    // Watch the existing parent while the local plugin checkout is absent.
+    let watch = if installed {
+        entry
+    } else {
+        Path::new("../../crates")
+    };
+    println!("cargo:rerun-if-changed={}", watch.display());
+    if installed {
         println!("cargo:rustc-cfg=echo_iflytek");
     }
 

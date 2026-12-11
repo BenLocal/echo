@@ -4,7 +4,7 @@ pub mod cloud;
 // The optional crate formats its own source and may be absent from this checkout.
 #[cfg(echo_iflytek)]
 #[rustfmt::skip]
-#[path = "../../../../crates/iflytek/src/lib.rs"]
+#[path = "../../../../crates/iflytek/src/echo_asr_plugin.rs"]
 mod iflytek;
 pub mod local;
 pub mod paraformer;
@@ -15,6 +15,17 @@ pub mod worker;
 use std::sync::Arc;
 
 use anyhow::Result;
+
+pub(crate) fn init_cloud_plugins() -> Result<(), String> {
+    #[cfg(echo_iflytek)]
+    {
+        static INIT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        INIT.get_or_init(|| iflytek::init().map_err(|err| err.to_string()))
+            .clone()
+    }
+    #[cfg(not(echo_iflytek))]
+    Ok(())
+}
 
 /// Streaming speech recognition output produced by an [`AsrEngine`].
 #[derive(Debug, Clone)]
