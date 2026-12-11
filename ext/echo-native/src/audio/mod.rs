@@ -2,6 +2,8 @@
 
 pub mod capture;
 pub mod devices;
+#[cfg(target_os = "linux")]
+mod linux_monitor;
 pub mod macos_perm;
 pub mod resampler;
 pub mod writer;

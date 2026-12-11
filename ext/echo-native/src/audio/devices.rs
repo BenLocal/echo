@@ -46,10 +46,10 @@ pub fn list_input_devices() -> Vec<AudioDeviceDto> {
 pub fn system_audio_status(devices: &[AudioDeviceDto]) -> String {
     #[cfg(target_os = "linux")]
     {
-        if devices.iter().any(|d| d.is_monitor) {
+        if super::linux_monitor::available() || devices.iter().any(|d| d.is_monitor) {
             return "PipeWire / PulseAudio Monitor 已就绪".to_owned();
         }
-        return "未检测到 Monitor 源，仅使用麦克风".to_owned();
+        "未检测到 Monitor 源，仅使用麦克风".to_owned()
     }
     #[cfg(target_os = "macos")]
     {

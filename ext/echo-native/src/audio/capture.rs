@@ -481,7 +481,10 @@ impl AudioTestController {
                 let open_res = (|| -> Result<cpal::Stream> {
                     let host = cpal::default_host();
                     let dev = resolve_input_device(&host, &mic_name_owned)?;
-                    let stream = build_input_stream(&dev, paused, stopped_stream, cmd_tx)?;
+                    let stream =
+                        build_input_stream(&dev, paused, stopped_stream, move |pcm, _| {
+                            let _ = cmd_tx.send(WorkerCmd::Pcm(pcm));
+                        })?;
                     stream.play()?;
                     Ok(stream)
                 })();
@@ -604,13 +607,44 @@ fn open_cpal_streams(
     let host = cpal::default_host();
     let device = resolve_input_device(&host, mic_device)?;
 
-    let mut streams = Vec::new();
-    let mic_stream = build_input_stream(&device, paused.clone(), stopped.clone(), cmd_tx.clone())?;
-    mic_stream.play()?;
-    streams.push(mic_stream);
+    #[cfg(target_os = "linux")]
+    let mut monitor = if source_type == "mixed" {
+        super::linux_monitor::MonitorCapture::open()
+            .inspect_err(|err| log::warn!("Cannot open the default system-audio monitor: {err}"))
+            .ok()
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let has_monitor = monitor.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let has_monitor = false;
 
-    if source_type == "mixed" {
-        // On Linux (PipeWire/PulseAudio) or macOS with virtual loopback device, capture monitor stream alongside mic.
+    let mic_tx = cmd_tx.clone();
+    let mic_stream = build_input_stream(
+        &device,
+        paused.clone(),
+        stopped.clone(),
+        move |pcm, paused| {
+            #[cfg(target_os = "linux")]
+            let mut pcm = pcm;
+            #[cfg(target_os = "linux")]
+            if let Some(capture) = &mut monitor
+                && let Err(err) = capture.mix(&mut pcm, paused)
+            {
+                log::warn!("System-audio monitor stopped: {err}");
+                monitor = None;
+            }
+            if !paused {
+                let _ = mic_tx.send(WorkerCmd::Pcm(pcm));
+            }
+        },
+    )?;
+    mic_stream.play()?;
+    let mut streams = vec![mic_stream];
+
+    if source_type == "mixed" && !has_monitor {
+        // Keep support for virtual loopback devices when the direct monitor is unavailable.
         if let Ok(devices) = host.input_devices() {
             for dev in devices {
                 if let Ok(name) = dev.name() {
@@ -623,7 +657,11 @@ fn open_cpal_streams(
                             &dev,
                             paused.clone(),
                             stopped.clone(),
-                            cmd_tx.clone(),
+                            move |pcm, paused| {
+                                if !paused {
+                                    let _ = cmd_tx.send(WorkerCmd::Pcm(pcm));
+                                }
+                            },
                         ) && mon_stream.play().is_ok()
                         {
                             streams.push(mon_stream);
@@ -642,7 +680,7 @@ fn build_input_stream(
     device: &cpal::Device,
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
-    cmd_tx: mpsc::Sender<WorkerCmd>,
+    mut on_pcm: impl FnMut(Vec<f32>, bool) + Send + 'static,
 ) -> Result<cpal::Stream> {
     let supported = device
         .default_input_config()
@@ -654,68 +692,43 @@ fn build_input_stream(
 
     let err_fn = |err| log::error!("cpal input stream error: {err}");
 
-    let resampler = Arc::new(Mutex::new(MonoResampler::new(sample_rate, channels)));
+    let mut resampler = MonoResampler::new(sample_rate, channels);
+    let mut push = move |data: &[f32]| {
+        if stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut out = Vec::with_capacity(data.len() / channels.max(1));
+        resampler.push_interleaved(data, &mut out);
+        if !out.is_empty() {
+            on_pcm(out, paused.load(Ordering::Relaxed));
+        }
+    };
 
     let stream = match sample_format {
         cpal::SampleFormat::F32 => {
-            let r = resampler.clone();
-            device.build_input_stream(
-                &config,
-                move |data: &[f32], _| {
-                    if stopped.load(Ordering::Relaxed) || paused.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let mut out = Vec::with_capacity(data.len() / channels.max(1));
-                    r.lock().unwrap().push_interleaved(data, &mut out);
-                    if !out.is_empty() {
-                        let _ = cmd_tx.send(WorkerCmd::Pcm(out));
-                    }
-                },
-                err_fn,
-                None,
-            )?
+            device.build_input_stream(&config, move |data: &[f32], _| push(data), err_fn, None)?
         }
-        cpal::SampleFormat::I16 => {
-            let r = resampler.clone();
-            device.build_input_stream(
-                &config,
-                move |data: &[i16], _| {
-                    if stopped.load(Ordering::Relaxed) || paused.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let floats: Vec<f32> = data.iter().map(|&s| (s as f32) / 32768.0).collect();
-                    let mut out = Vec::with_capacity(floats.len() / channels.max(1));
-                    r.lock().unwrap().push_interleaved(&floats, &mut out);
-                    if !out.is_empty() {
-                        let _ = cmd_tx.send(WorkerCmd::Pcm(out));
-                    }
-                },
-                err_fn,
-                None,
-            )?
-        }
-        cpal::SampleFormat::U16 => {
-            let r = resampler;
-            device.build_input_stream(
-                &config,
-                move |data: &[u16], _| {
-                    if stopped.load(Ordering::Relaxed) || paused.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let floats: Vec<f32> = data
-                        .iter()
-                        .map(|&s| ((s as f32) - 32768.0) / 32768.0)
-                        .collect();
-                    let mut out = Vec::with_capacity(floats.len() / channels.max(1));
-                    r.lock().unwrap().push_interleaved(&floats, &mut out);
-                    if !out.is_empty() {
-                        let _ = cmd_tx.send(WorkerCmd::Pcm(out));
-                    }
-                },
-                err_fn,
-                None,
-            )?
-        }
+        cpal::SampleFormat::I16 => device.build_input_stream(
+            &config,
+            move |data: &[i16], _| {
+                let floats: Vec<f32> = data.iter().map(|&s| f32::from(s) / 32768.0).collect();
+                push(&floats);
+            },
+            err_fn,
+            None,
+        )?,
+        cpal::SampleFormat::U16 => device.build_input_stream(
+            &config,
+            move |data: &[u16], _| {
+                let floats: Vec<f32> = data
+                    .iter()
+                    .map(|&s| (f32::from(s) - 32768.0) / 32768.0)
+                    .collect();
+                push(&floats);
+            },
+            err_fn,
+            None,
+        )?,
         other => anyhow::bail!("unsupported cpal input sample format: {other:?}"),
     };
 

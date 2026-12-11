@@ -374,7 +374,7 @@ function Sidebar() {
             color={() => colors().muted}
           />
           <Text style={{ fontSize: 11.5, color: colors().muted }}>
-            {inputSource() === "mixed" ? "系统" : "麦"}
+            {inputSource() === "mixed" ? "麦 + 系统" : "麦"}
           </Text>
         </Button>
       </View>
