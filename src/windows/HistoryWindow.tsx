@@ -1100,10 +1100,14 @@ function SessionWorkspace() {
 }
 
 export function HistoryWindow() {
+  const win = currentWindow();
+  // GTK can initially lay out the content using the development host's default viewport.
+  const contentSize = () => win?.state()?.contentBounds.size;
+
   return (
     <View
       testID="history-window-root"
-      style={{ flex: 1, backgroundColor: colors().canvas, position: "relative" }}
+      style={{ ...(contentSize() ?? { flex: 1 }), backgroundColor: colors().canvas, position: "relative" }}
     >
       <CustomTitlebar />
 

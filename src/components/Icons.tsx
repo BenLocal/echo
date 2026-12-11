@@ -20,6 +20,7 @@ export type IconName =
   | "skip-forward"
   | "font-size"
   | "opacity"
+  | "resize-corner"
   | "copy"
   | "download"
   | "reset"
@@ -136,6 +137,10 @@ const ICONS: Record<IconName, IconSpec> = {
   opacity: {
     stroke: ["M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16Z"],
     fill: ["M12 4v16a8 8 0 0 0 0-16Z"],
+  },
+  "resize-corner": {
+    stroke: ["M5 19 19 5", "M12 19l7-7"],
+    strokeWidth: 2,
   },
   copy: {
     stroke: [

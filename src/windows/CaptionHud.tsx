@@ -1,4 +1,4 @@
-import { Text, View, type JSX } from "nsh";
+import { Scroll, Text, View, computed, effect, signal, type JSX, type ScrollRef } from "nsh";
 import { Button, Tooltip } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { SvgIcon } from "../components/Icons";
@@ -27,6 +27,13 @@ import { HUD_FONT_SIZES } from "../store/theme";
 
 const METER_INDICES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 const SIZE_LABELS = { sm: "S", md: "M", lg: "L" } as const;
+const HUD_WINDOW_ID = "caption-hud";
+const HUD_DEFAULT_SIZE = { width: 640, height: 108 };
+const HUD_MAX_CHARACTERS = 1_200;
+
+function captionText(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
 
 function hudTooltip(text: string | (() => string)) {
   return (
@@ -82,6 +89,10 @@ export function CaptionHudContent() {
   const isRec = () => recState() === "recording";
   const isPaused = () => recState() === "paused";
   const fontSize = () => HUD_FONT_SIZES[hudSize()];
+  const lineHeight = () => fontSize() * 1.45;
+  const backgroundAction = () => (hudSolid() ? "切换为半透明背景" : "切换为实色背景");
+  // The Linux development host can fall back to its phone-sized layout viewport.
+  const windowSize = () => Window.get(HUD_WINDOW_ID)?.state()?.contentBounds.size ?? HUD_DEFAULT_SIZE;
 
   const statusHint = () => {
     if (isPaused()) return "已暂停";
@@ -89,38 +100,67 @@ export function CaptionHudContent() {
     return "待机";
   };
 
-  const prevText = () => {
-    const list = segments();
-    if (!isActive()) {
-      return list.length >= 2 ? list[list.length - 2].text : "";
+  const pending = computed(() => {
+    const text = isActive() ? captionText(interimText()) : "";
+    const tail = Array.from(text).slice(-HUD_MAX_CHARACTERS);
+    return { text: tail.join(""), length: tail.length };
+  });
+  const finalText = computed(() => {
+    if (isActive() && recSessionId() !== activeSessionId()) {
+      return "";
     }
-    if (recSessionId() === activeSessionId() && list.length > 0) {
-      return list[list.length - 1].text;
-    }
-    return "";
-  };
 
-  const currText = () => {
-    const list = segments();
-    if (!isActive()) {
-      return list.length >= 1 ? list[list.length - 1].text : "";
+    const pendingLength = pending().length;
+    let remaining = HUD_MAX_CHARACTERS - pendingLength - (pendingLength ? 1 : 0);
+    const recent: string[] = [];
+    const captions = segments();
+    for (let index = captions.length - 1; index >= 0 && remaining > 0; index--) {
+      const tail = Array.from(captionText(captions[index].text)).slice(-remaining);
+      if (tail.length === 0) continue;
+      recent.push(tail.join(""));
+      remaining -= tail.length + 1;
     }
-    return interimText();
-  };
+    return recent.reverse().join(" ");
+  });
+  const scroll = signal<ScrollRef | null>(null);
+  const viewport = signal({ width: 0, height: 0 });
+  const textHeight = signal(0);
+  const halfPage = () => Math.max(1, Math.floor(viewport().height / lineHeight() / 2)) * lineHeight();
+  let scrollTop = 0;
+  let previousPage = "";
+  let previousScroll: ScrollRef | null = null;
 
-  const currIsPending = () => isActive() && Boolean(interimText());
-  const currColor = () => {
-    if (!isActive()) {
-      return effectiveFinalColor();
-    }
-    return currIsPending() ? effectivePendingColor() : colors().muted;
-  };
+  effect(() => {
+    const ref = scroll();
+    const { width, height } = viewport();
+    const contentHeight = textHeight();
+    const step = halfPage();
+    const session = isActive() ? recSessionId() : activeSessionId();
+    if (!ref || !height) return;
+
+    const page = [session, width, height, step].join("/");
+    const sameScroll = ref === previousScroll;
+    const samePage = sameScroll && page === previousPage;
+    previousScroll = ref;
+    previousPage = page;
+    const overflow = Math.max(0, contentHeight - height);
+    const nextPage = Math.ceil(Math.max(0, overflow - 0.5) / step) * step;
+    // Keep the current page during interim corrections. The spacer lets a full
+    // page advance by half a window even when only one new line has arrived.
+    const offset = Math.min(
+      overflow ? overflow + step : 0,
+      samePage ? Math.max(scrollTop, nextPage) : nextPage,
+    );
+    if (sameScroll && Math.abs(offset - scrollTop) < 0.5) return;
+    scrollTop = offset;
+    ref.scrollTo({ y: offset, animated: samePage });
+  });
 
   return (
     <View
       testID="caption-hud"
       style={{
-        flex: 1,
+        ...windowSize(),
         backgroundColor: hudSolid() ? colors().hudBgSolid : colors().hudBg,
         borderWidth: 1,
         borderColor: colors().border,
@@ -216,8 +256,8 @@ export function CaptionHudContent() {
 
           <HudIconButton
             testID="hud-opacity-btn"
-            label="切换背景透明度"
-            tip="切换透明 / 实色背景"
+            label={backgroundAction}
+            tip={backgroundAction}
             bg={() => (hudSolid() ? colors().surfaceHover : "transparent")}
             onPress={() => void toggleHudSolid()}
           >
@@ -277,63 +317,65 @@ export function CaptionHudContent() {
         </View>
       </View>
 
-      {/* Dual-State Caption Body */}
       <View
-        selectable
         style={{
           flex: 1,
           paddingHorizontal: 14,
           paddingVertical: 9,
-          justifyContent: "center",
-          gap: 4,
         }}
       >
-        <If when={Boolean(prevText())}>
-          {() => (
-            <Text
-              testID="hud-prev-line"
-              style={{
-                numberOfLines: 1,
-                textOverflow: "ellipsis",
-                fontSize: fontSize(),
-                lineHeight: fontSize() * 1.45,
-                color: effectiveFinalColor(),
-                opacity: 0.72,
-              }}
-            >
-              {prevText()}
-            </Text>
-          )}
-        </If>
+        <Scroll
+          testID="hud-caption-scroll"
+          ref={(node) => scroll.set(node)}
+          onLayout={({ bounds }) => viewport.set(bounds.size)}
+          style={{ flex: 1, minHeight: 0 }}
+          bounces={false}
+        >
+          <Text
+            testID="hud-caption-text"
+            onLayout={({ bounds }) => textHeight.set(bounds.size.height)}
+            style={{
+              flexShrink: 0,
+              fontSize: fontSize(),
+              lineHeight: lineHeight(),
+              color: effectiveFinalColor(),
+              userSelect: "text",
+            }}
+          >
+            {finalText()}
+            {finalText() && pending().text ? " " : ""}
+            <Text style={{ color: effectivePendingColor() }}>{pending().text}</Text>
+          </Text>
+          <View style={{ height: halfPage(), flexShrink: 0 }} />
+        </Scroll>
+      </View>
 
-        <If when={Boolean(currText())}>
-          {() => (
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 8,
-                paddingLeft: currIsPending() ? 8 : 0,
-                borderLeftWidth: currIsPending() ? 2 : 0,
-                borderColor: effectivePendingColor(),
-              }}
-            >
-              <Text
-                testID="hud-current-line"
-                style={{
-                  flex: 1,
-                  numberOfLines: 1,
-                  textOverflow: "ellipsis",
-                  fontSize: fontSize(),
-                  lineHeight: fontSize() * 1.45,
-                  color: currColor(),
-                }}
-              >
-                {currText()}
-              </Text>
-            </View>
-          )}
-        </If>
+      <View
+        testID="hud-resize-right"
+        desktop={{ windowResize: "right" }}
+        style={{ position: "absolute", right: 0, top: 30, bottom: 16, width: 8, cursor: "ew-resize" }}
+      />
+      <View
+        testID="hud-resize-bottom"
+        desktop={{ windowResize: "bottom" }}
+        style={{ position: "absolute", left: 0, right: 16, bottom: 0, height: 8, cursor: "ns-resize" }}
+      />
+      <View
+        testID="hud-resize-corner"
+        accessibilityLabel="拖动调整浮窗大小"
+        desktop={{ windowResize: "bottomRight" }}
+        style={{
+          position: "absolute",
+          right: 0,
+          bottom: 0,
+          width: 16,
+          height: 16,
+          alignItems: "center",
+          justifyContent: "center",
+          cursor: "nwse-resize",
+        }}
+      >
+        <SvgIcon name="resize-corner" size={11} color={() => colors().muted} />
       </View>
     </View>
   );
@@ -342,19 +384,19 @@ export function CaptionHudContent() {
 export function CaptionHudWindow() {
   return (
     <Window
-      id="caption-hud"
+      id={HUD_WINDOW_ID}
+      title="悬浮字幕"
       kind="panel"
       frame="none"
       level="floating"
       workspaces="all"
       transparent
-      backdrop={hudSolid() ? "none" : "hud"}
       focusable={false}
       activate={false}
       resizable
       movable
       shadow
-      defaultSize={{ width: 640, height: 108 }}
+      defaultSize={HUD_DEFAULT_SIZE}
       minSize={{ width: 380, height: 86 }}
       restoreBounds
       open={hudVisible()}

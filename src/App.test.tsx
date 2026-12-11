@@ -18,6 +18,16 @@ async function waitForSegments(sessionId: string, minCount: number, timeoutMs = 
 }
 
 describe("Echo desktop application", () => {
+  test("fills the main window at its default size", async () => {
+    const app = await open("./App.tsx", { platform: "linux" });
+    await app.waitFor("id:history-window-root");
+
+    const contentSize = app.window("main").state()!.contentBounds.size;
+    const layout = app.layout("id:history-window-root")!;
+    expect(Math.abs(layout.width - contentSize.width)).toBeLessThanOrEqual(1);
+    expect(Math.abs(layout.height - contentSize.height)).toBeLessThanOrEqual(1);
+  });
+
   test("shows clean empty workspace without demo audio buttons and navigates settings", async () => {
     const app = await open("./App.tsx", {
       platform: "macos",
