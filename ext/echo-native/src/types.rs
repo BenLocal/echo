@@ -13,6 +13,8 @@ pub struct AppConfig {
     pub hud_size: String,
     /// Whether the floating HUD uses a solid background instead of translucent material.
     pub hud_solid: bool,
+    /// Custom background opacity for the translucent HUD, as a percentage.
+    pub hud_translucent_opacity: Option<u16>,
     /// Optional custom hex color for finalized captions (`is_final = true`).
     pub final_caption_color: Option<String>,
     /// Optional custom hex color for unfinalized captions (`is_final = false`).
@@ -53,6 +55,7 @@ impl Default for AppConfig {
             theme: "dark".to_owned(),
             hud_size: "md".to_owned(),
             hud_solid: false,
+            hud_translucent_opacity: None,
             final_caption_color: None,
             pending_caption_color: None,
             keep_in_background: true,

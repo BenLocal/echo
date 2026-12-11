@@ -23,6 +23,7 @@ export type ExportFormat = "md" | "srt" | "txt";
 export const theme = signal<"dark" | "light">("dark");
 export const hudSize = signal<HudSize>("md");
 export const hudSolid = signal<boolean>(false);
+const hudTranslucentOpacity = signal<number | null>(null);
 export const finalCaptionColor = signal<string | null>(null);
 export const pendingCaptionColor = signal<string | null>(null);
 export const keepInBackground = signal<boolean>(true);
@@ -73,7 +74,8 @@ export const waveformBars = signal<number[]>(new Array(136).fill(0.14));
 // Recording signals
 export const recState = signal<RecState>("idle");
 export const recSessionId = signal<string | null>(null);
-export const recElapsedMs = signal<number>(0);
+const recElapsedSeconds = signal(0);
+export const recElapsedText = computed(() => formatTime(recElapsedSeconds() * 1000, false));
 export const audioLevel = signal<number>(0);
 export const interimText = signal<string>("");
 export const interimUtteranceId = signal<string>("");
@@ -118,6 +120,12 @@ export const audioTestWarningMessage = signal<string | null>(null);
 
 // Derived theme helpers
 export const colors = computed(() => palette(theme()));
+export const hudBackgroundOpacity = computed(() =>
+  hudSolid() ? 100 : hudTranslucentOpacity() ?? colors().hudDefaultOpacity,
+);
+export const hudBackgroundColor = computed(() =>
+  hudSolid() ? colors().hudBgSolid : `rgba(${colors().hudBgRgb}, ${hudBackgroundOpacity() / 100})`,
+);
 
 export const effectiveFinalColor = computed(
   () => finalCaptionColor() ?? (theme() === "light" ? "#111111" : "#ededed"),
@@ -210,6 +218,9 @@ function applyConfigToSignals(cfg: AppConfig) {
   setColorScheme(nextTheme);
   hudSize.set(cfg.hudSize === "sm" || cfg.hudSize === "lg" ? cfg.hudSize : "md");
   hudSolid.set(Boolean(cfg.hudSolid));
+  hudTranslucentOpacity.set(
+    cfg.hudTranslucentOpacity == null ? null : Math.min(cfg.hudTranslucentOpacity, 99),
+  );
   finalCaptionColor.set(cfg.finalCaptionColor ?? null);
   pendingCaptionColor.set(cfg.pendingCaptionColor ?? null);
   keepInBackground.set(cfg.keepInBackground);
@@ -235,6 +246,7 @@ function currentConfigSnapshot(): AppConfig {
     theme: theme(),
     hudSize: hudSize(),
     hudSolid: hudSolid(),
+    hudTranslucentOpacity: hudTranslucentOpacity(),
     finalCaptionColor: finalCaptionColor(),
     pendingCaptionColor: pendingCaptionColor(),
     keepInBackground: keepInBackground(),
@@ -363,9 +375,9 @@ export async function startRecording(simulateInput = false) {
     segments.set([]);
     waveformBars.set(new Array(136).fill(0.12));
 
-    recState.set("recording");
+    recElapsedSeconds.set(0);
     recSessionId.set(created.id);
-    recElapsedMs.set(0);
+    recState.set("recording");
     interimText.set("");
     interimUtteranceId.set("");
     hudVisible.set(true);
@@ -629,8 +641,9 @@ export async function cycleHudSize() {
   showToast(`字号 ${labels[next]}`);
 }
 
-export async function toggleHudSolid() {
-  await persistConfig({ hudSolid: !hudSolid() });
+export function setHudBackgroundOpacity(opacity: number) {
+  if (opacity < 100) hudTranslucentOpacity.set(opacity);
+  hudSolid.set(opacity === 100);
 }
 
 export async function toggleInputSource() {
@@ -798,18 +811,19 @@ export async function initApp(): Promise<void> {
       await EchoNative.on("audio_level", (raw) => {
         try {
           const ev = JSON.parse(raw) as { level: number; elapsedMs: number };
-          audioLevel.set(ev.level);
-          recElapsedMs.set(ev.elapsedMs);
           const sid = recSessionId();
-          if (sid) {
-            sessions.update((list) =>
-              list.map((s) =>
-                s.id === sid && ev.elapsedMs > s.durationMs
-                  ? { ...s, durationMs: ev.elapsedMs }
-                  : s,
-              ),
-            );
-          }
+          if (!sid || recState() !== "recording") return;
+
+          audioLevel.set(ev.level);
+          const elapsedSeconds = Math.floor(ev.elapsedMs / 1000);
+          if (elapsedSeconds > recElapsedSeconds()) recElapsedSeconds.set(elapsedSeconds);
+          sessions.update((list) =>
+            list.map((s) =>
+              s.id === sid && ev.elapsedMs > s.durationMs
+                ? { ...s, durationMs: ev.elapsedMs }
+                : s,
+            ),
+          );
         } catch {}
       }),
       await EchoNative.on("transcript_interim", (raw) => {

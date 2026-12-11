@@ -145,6 +145,20 @@ describe("Echo desktop application", () => {
     await app.waitFor("id:caption-hud");
     await app.press("id:hud-size-btn");
     await app.press("id:hud-opacity-btn");
+    await app.waitFor("id:hud-opacity-slider");
+    await app.waitUntil(() => app.texts().includes("55%"));
+    const initialBackground = app.viewStyle("id:caption-hud")?.backgroundColor;
+    await app.dragAndHold("label:背景不透明度", { x: -36 });
+    const shownOpacity = app.texts().filter((text) => /^\d+%$/.test(text)).at(-1);
+    expect(Number(shownOpacity?.slice(0, -1))).toBeLessThan(55);
+    expect(app.viewStyle("id:caption-hud")?.backgroundColor).not.toEqual(initialBackground);
+    await app.drop();
+    expect(await EchoNative.getConfig()).toMatchObject({
+      hudSolid: false,
+      hudTranslucentOpacity: Number(shownOpacity?.slice(0, -1)),
+    });
+    await app.press("id:hud-opacity-btn");
+    await app.waitUntil(() => !app.shows("id:hud-opacity-slider"));
     await app.press("id:hud-hide-btn");
     await app.waitUntil(() => app.window("caption-hud").state() === null);
 

@@ -1,5 +1,5 @@
 import { Scroll, Text, View, computed, effect, signal, type JSX, type ScrollRef } from "nsh";
-import { Button, Tooltip } from "nsh/base";
+import { Button, Popover, Slider, Tooltip } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { SvgIcon } from "../components/Icons";
 import {
@@ -9,18 +9,19 @@ import {
   cycleHudSize,
   effectiveFinalColor,
   effectivePendingColor,
-  formatTime,
+  hudBackgroundColor,
+  hudBackgroundOpacity,
   hudSize,
-  hudSolid,
   hudVisible,
   interimText,
-  recElapsedMs,
+  recElapsedText,
   recSessionId,
   recState,
   activeSessionId,
+  persistConfig,
   segments,
+  setHudBackgroundOpacity,
   stopRecording,
-  toggleHudSolid,
   togglePauseRecording,
 } from "../store/app";
 import { HUD_FONT_SIZES } from "../store/theme";
@@ -58,8 +59,7 @@ function HudIconButton(props: {
   testID?: string;
   label: string | (() => string);
   tip: string | (() => string);
-  onPress: () => void;
-  bg?: () => string;
+  onPress?: () => void;
   hoverBg?: () => string;
   children: JSX.Element;
 }) {
@@ -75,7 +75,7 @@ function HudIconButton(props: {
         borderRadius: 4,
         alignItems: "center",
         justifyContent: "center",
-        backgroundColor: props.bg ? props.bg() : "transparent",
+        backgroundColor: "transparent",
       }}
       hoverStyle={{ backgroundColor: props.hoverBg ? props.hoverBg() : colors().surfaceHover }}
     >
@@ -90,7 +90,6 @@ export function CaptionHudContent() {
   const isPaused = () => recState() === "paused";
   const fontSize = () => HUD_FONT_SIZES[hudSize()];
   const lineHeight = () => fontSize() * 1.45;
-  const backgroundAction = () => (hudSolid() ? "切换为半透明背景" : "切换为实色背景");
   // The Linux development host can fall back to its phone-sized layout viewport.
   const windowSize = () => Window.get(HUD_WINDOW_ID)?.state()?.contentBounds.size ?? HUD_DEFAULT_SIZE;
 
@@ -161,7 +160,7 @@ export function CaptionHudContent() {
       testID="caption-hud"
       style={{
         ...windowSize(),
-        backgroundColor: hudSolid() ? colors().hudBgSolid : colors().hudBg,
+        backgroundColor: hudBackgroundColor(),
         borderWidth: 1,
         borderColor: colors().border,
         borderRadius: 11,
@@ -234,7 +233,7 @@ export function CaptionHudContent() {
                 class="tabular-nums font-mono"
                 style={{ fontSize: 11, color: colors().muted }}
               >
-                {formatTime(recElapsedMs(), false)}
+                {recElapsedText()}
               </Text>
             )}
           </If>
@@ -254,19 +253,65 @@ export function CaptionHudContent() {
             <SvgIcon name="font-size" size={13} color={() => colors().muted} />
           </HudIconButton>
 
-          <HudIconButton
-            testID="hud-opacity-btn"
-            label={backgroundAction}
-            tip={backgroundAction}
-            bg={() => (hudSolid() ? colors().surfaceHover : "transparent")}
-            onPress={() => void toggleHudSolid()}
+          <Popover
+            offset={6}
+            margin={4}
+            popupStyle={{
+              backgroundColor: colors().surfaceElevated,
+              borderWidth: 1,
+              borderColor: colors().borderStrong,
+              borderRadius: 8,
+              paddingHorizontal: 10,
+              paddingVertical: 4,
+            }}
+            trigger={
+              <HudIconButton
+                testID="hud-opacity-btn"
+                label="调整背景不透明度"
+                tip={() => `背景不透明度 ${hudBackgroundOpacity()}%`}
+              >
+                <SvgIcon name="opacity" size={13} color={() => colors().muted} />
+              </HudIconButton>
+            }
           >
-            <SvgIcon
-              name="opacity"
-              size={13}
-              color={() => (hudSolid() ? colors().fg : colors().muted)}
-            />
-          </HudIconButton>
+            <View
+              desktop={{ windowDrag: false }}
+              style={{ flexDirection: "row", alignItems: "center", gap: 10 }}
+            >
+              <Slider
+                testID="hud-opacity-slider"
+                accessibilityLabel="背景不透明度"
+                min={0}
+                max={100}
+                value={hudBackgroundOpacity()}
+                onChange={({ value }) => {
+                  if (typeof value === "number") setHudBackgroundOpacity(value);
+                }}
+                onChangeEnd={() => void persistConfig()}
+                style={{ width: 116 }}
+                trackStyle={{ height: 24, justifyContent: "center", paddingHorizontal: 6 }}
+                indicatorStyle={{
+                  height: 4,
+                  borderRadius: 999,
+                  backgroundColor: colors().borderStrong,
+                }}
+                rangeStyle={{ borderRadius: 999, backgroundColor: colors().fg }}
+                thumbStyle={{
+                  width: 12,
+                  height: 12,
+                  borderRadius: 999,
+                  backgroundColor: colors().fg,
+                }}
+              />
+              <Text
+                testID="hud-opacity-value"
+                class="tabular-nums font-mono"
+                style={{ width: 34, fontSize: 11, color: colors().fg, textAlign: "right" }}
+              >
+                {hudBackgroundOpacity()}%
+              </Text>
+            </View>
+          </Popover>
 
           <HudIconButton
             testID="hud-bookmark-btn"

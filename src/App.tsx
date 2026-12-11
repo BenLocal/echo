@@ -1,4 +1,4 @@
-import { Image, computed, effect, keymap, mount, signal } from "nsh";
+import { Image, computed, effect, keymap, mount, platform, signal, untracked } from "nsh";
 import { Application, GlobalShortcut, Menu, Tray, Window } from "nsh/desktop";
 import traySvg from "../assets/tray.svg";
 import {
@@ -17,12 +17,11 @@ import {
   bookmarkLatest,
   disposeAppListeners,
   exportOpen,
-  formatTime,
   hudVisible,
   initApp,
   keepInBackground,
   mainWindowOpen,
-  recElapsedMs,
+  recElapsedText,
   recState,
   searchQuery,
   settingsOpen,
@@ -122,7 +121,6 @@ export default function App() {
     void bookmarkLatest();
   });
 
-  const recElapsedText = computed(() => formatTime(recElapsedMs(), false));
   const trayVolumeBucket = signal(0);
 
   effect(() => {
@@ -177,8 +175,12 @@ export default function App() {
   effect(() => {
     const state = recState();
     const isActive = state !== "idle";
-    const elapsed = recElapsedText();
-    const bucket = trayVolumeBucket();
+    const elapsed = isActive ? recElapsedText() : "";
+    // AppKit reapplies the title on each Tray.set. Sample the meter with the clock
+    // while the title is visible so audio-level changes don't redraw it.
+    const bucket = platform.os === "macos" && isActive
+      ? untracked(trayVolumeBucket)
+      : trayVolumeBucket();
     const testing = audioTestActive();
     const hud = hudVisible();
     const winOpen = mainWindowOpen();
@@ -272,10 +274,11 @@ export default function App() {
     });
   });
 
+  const hasActiveSession = computed(() => Boolean(activeSession()));
   effect(() => {
     const isActive = recState() !== "idle";
     const isPaused = recState() === "paused";
-    const hasSession = Boolean(activeSession());
+    const hasSession = hasActiveSession();
 
     Menu.setApplicationMenu([
       {

@@ -27,6 +27,7 @@ import {
   effectivePendingColor,
   finalCaptionColor,
   formatBytes,
+  hudBackgroundColor,
   hudSize,
   hudSolid,
   inputSource,
@@ -329,7 +330,7 @@ function GeneralPane() {
           borderRadius: 8,
           borderWidth: 1,
           borderColor: colors().border,
-          backgroundColor: hudSolid() ? colors().hudBgSolid : colors().hudBg,
+          backgroundColor: hudBackgroundColor(),
           gap: 6,
         }}
       >

@@ -21,7 +21,8 @@ export interface EchoPalette {
   bookmarkBorder: string;
   pending: string;
   pendingSoft: string;
-  hudBg: string;
+  hudBgRgb: string;
+  hudDefaultOpacity: number;
   hudBgSolid: string;
   waveIdle: string;
   wavePlayed: string;
@@ -52,7 +53,8 @@ const DARK_PALETTE: EchoPalette = {
   bookmarkBorder: "rgba(245, 166, 35, 0.32)",
   pending: "#60a5fa",
   pendingSoft: "rgba(96, 165, 250, 0.14)",
-  hudBg: "rgba(12, 12, 14, 0.55)",
+  hudBgRgb: "12, 12, 14",
+  hudDefaultOpacity: 55,
   hudBgSolid: "#0c0c0e",
   waveIdle: "#2d2d32",
   wavePlayed: "#e5e5ea",
@@ -83,7 +85,8 @@ const LIGHT_PALETTE: EchoPalette = {
   bookmarkBorder: "rgba(217, 119, 6, 0.30)",
   pending: "#0284c7",
   pendingSoft: "rgba(2, 132, 199, 0.10)",
-  hudBg: "rgba(250, 250, 250, 0.60)",
+  hudBgRgb: "250, 250, 250",
+  hudDefaultOpacity: 60,
   hudBgSolid: "#ffffff",
   waveIdle: "#d4d4d8",
   wavePlayed: "#18181b",
