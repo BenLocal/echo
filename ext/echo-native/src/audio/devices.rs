@@ -4,6 +4,13 @@ use cpal::traits::{DeviceTrait, HostTrait};
 
 use crate::types::AudioDeviceDto;
 
+pub(super) fn is_monitor_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["monitor", "loopback", "blackhole", "soundflower"]
+        .iter()
+        .any(|keyword| lower.contains(keyword))
+}
+
 /// Enumerates available audio input devices (including Linux monitor sources when present).
 pub fn list_input_devices() -> Vec<AudioDeviceDto> {
     let host = cpal::default_host();
@@ -15,11 +22,7 @@ pub fn list_input_devices() -> Vec<AudioDeviceDto> {
             let name = dev
                 .name()
                 .unwrap_or_else(|_| format!("Input Device {}", idx + 1));
-            let lower = name.to_ascii_lowercase();
-            let is_monitor = lower.contains("monitor")
-                || lower.contains("loopback")
-                || lower.contains("blackhole")
-                || lower.contains("soundflower");
+            let is_monitor = is_monitor_name(&name);
             let is_default = default_name.as_deref() == Some(name.as_str());
             devices.push(AudioDeviceDto {
                 id: name.clone(),
@@ -56,7 +59,7 @@ pub fn system_audio_status(devices: &[AudioDeviceDto]) -> String {
         if devices.iter().any(|d| d.is_monitor) {
             return "已检测到虚拟 loopback 音频设备".to_owned();
         }
-        "macOS 系统内录就绪（ScreenCaptureKit / 虚拟声卡兼容）".to_owned()
+        "未检测到 BlackHole / Loopback 虚拟输入".to_owned()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

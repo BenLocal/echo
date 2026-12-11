@@ -15,9 +15,11 @@ use crate::asr::local::create_local_asr_engine;
 use crate::asr::worker::AsyncAsrWorker;
 use crate::asr::{AsrEngine, AsrOutput, AsrSink};
 use crate::audio::denoise::{MicDenoiser, mix_system_audio};
+use crate::audio::echo_cancel::EchoCanceller;
 use crate::audio::macos_perm::{
     MicPermission, diagnose_silent_input, ensure_mic_permission, inspect_input_hardware,
 };
+use crate::audio::playback_reference::{PlaybackBuffer, PlaybackReference};
 use crate::audio::resampler::{MonoResampler, TARGET_SAMPLE_RATE, f32_to_i16, rms_level};
 use crate::audio::writer::SessionAudioWriter;
 use crate::db::{Database, now_unix_ms};
@@ -33,7 +35,67 @@ enum WorkerCmd {
     Mic { samples: Vec<f32>, system: Vec<i16> },
     Pcm(Vec<f32>),
     SetMicDenoiser(Option<MicDenoiser>),
+    EnableEchoCancellation,
+    DisableEchoCancellation,
     Stop(mpsc::Sender<Result<(String, i64, i64)>>),
+}
+
+#[derive(Clone, Copy)]
+struct CaptureOptions {
+    mix_playback: bool,
+    cancel_echo: bool,
+}
+
+struct MicPipeline {
+    denoiser: Option<MicDenoiser>,
+    echo_canceller: Option<EchoCanceller>,
+    mix_playback: bool,
+}
+
+impl MicPipeline {
+    fn process(&mut self, mut mic: Vec<f32>, mut render: Vec<i16>) -> Vec<f32> {
+        if let Some(aec) = &mut self.echo_canceller {
+            (mic, render) = aec.process(&mic, &render);
+        }
+        self.denoise_and_mix(mic, render)
+    }
+
+    fn denoise_and_mix(&mut self, mut mic: Vec<f32>, mut render: Vec<i16>) -> Vec<f32> {
+        if !self.mix_playback {
+            render.clear();
+        }
+        if mic.is_empty() {
+            return mic;
+        }
+        if let Some(denoiser) = &mut self.denoiser {
+            denoiser.process(&mic, render)
+        } else {
+            mix_system_audio(&mut mic, render);
+            mic
+        }
+    }
+
+    fn set_denoiser(&mut self, next: Option<MicDenoiser>) -> Vec<f32> {
+        let tail = self
+            .denoiser
+            .as_mut()
+            .map_or_else(Vec::new, MicDenoiser::flush);
+        self.denoiser = next;
+        tail
+    }
+
+    fn flush_echo(&mut self) -> Vec<f32> {
+        self.echo_canceller.take().map_or_else(Vec::new, |mut aec| {
+            let (mic, render) = aec.flush();
+            self.denoise_and_mix(mic, render)
+        })
+    }
+
+    fn flush(&mut self) -> Vec<f32> {
+        let mut tail = self.flush_echo();
+        tail.extend(self.set_denoiser(None));
+        tail
+    }
 }
 
 struct StreamThread {
@@ -93,6 +155,11 @@ impl RecordingController {
         let cloud_api_key = req.cloud_api_key.clone().unwrap_or_default();
         let cloud_api_secret = req.cloud_api_secret.clone().unwrap_or_default();
         let source_type = req.source_type.clone().unwrap_or_else(|| "mic".to_owned());
+        let mix_playback = source_type == "mixed";
+        let capture = CaptureOptions {
+            mix_playback,
+            cancel_echo: req.echo_cancellation.unwrap_or(mix_playback),
+        };
         let mic_device = req
             .mic_device
             .clone()
@@ -230,19 +297,28 @@ impl RecordingController {
             bare_dev_host,
             writer,
             asr,
-            denoiser,
+            MicPipeline {
+                denoiser,
+                echo_canceller: None,
+                mix_playback,
+            },
             cmd_rx,
         )?;
 
         let stream_thread = if simulate {
             spawn_simulated_input_thread(paused.clone(), stopped.clone(), cmd_tx.clone(), asr_sink)?
         } else {
+            let warning_emitter = emitter.clone();
+            let warning_session = session_id.clone();
             spawn_cpal_input_thread(
                 mic_device,
-                source_type,
+                capture,
                 paused.clone(),
                 stopped.clone(),
                 cmd_tx.clone(),
+                move |message| {
+                    emit_session_state(&warning_emitter, &warning_session, "warning", Some(message))
+                },
             )?
         };
 
@@ -342,7 +418,7 @@ fn spawn_processing_worker(
     bare_dev_host: bool,
     mut writer: SessionAudioWriter,
     mut asr: Box<dyn AsrEngine>,
-    mut denoiser: Option<MicDenoiser>,
+    mut pipeline: MicPipeline,
     rx: mpsc::Receiver<WorkerCmd>,
 ) -> Result<JoinHandle<()>> {
     let handle = thread::Builder::new()
@@ -356,27 +432,15 @@ fn spawn_processing_worker(
 
             while let Ok(cmd) = rx.recv() {
                 let (pcm_16k, stop) = match cmd {
-                    WorkerCmd::Mic {
-                        mut samples,
-                        system,
-                    } => {
-                        if let Some(denoiser) = &mut denoiser {
-                            (denoiser.process(&samples, system), None)
-                        } else {
-                            mix_system_audio(&mut samples, system);
-                            (samples, None)
-                        }
-                    }
+                    WorkerCmd::Mic { samples, system } => (pipeline.process(samples, system), None),
                     WorkerCmd::Pcm(samples) => (samples, None),
-                    WorkerCmd::SetMicDenoiser(next) => {
-                        let tail = denoiser.as_mut().map_or_else(Vec::new, MicDenoiser::flush);
-                        denoiser = next;
-                        (tail, None)
+                    WorkerCmd::SetMicDenoiser(next) => (pipeline.set_denoiser(next), None),
+                    WorkerCmd::EnableEchoCancellation => {
+                        pipeline.echo_canceller = Some(EchoCanceller::new());
+                        continue;
                     }
-                    WorkerCmd::Stop(reply) => (
-                        denoiser.as_mut().map_or_else(Vec::new, MicDenoiser::flush),
-                        Some(reply),
-                    ),
+                    WorkerCmd::DisableEchoCancellation => (pipeline.flush_echo(), None),
+                    WorkerCmd::Stop(reply) => (pipeline.flush(), Some(reply)),
                 };
 
                 if !pcm_16k.is_empty() {
@@ -428,10 +492,11 @@ fn spawn_processing_worker(
 
 fn spawn_cpal_input_thread(
     mic_device: String,
-    source_type: String,
+    capture: CaptureOptions,
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<WorkerCmd>,
+    warn: impl Fn(String) + Send + 'static,
 ) -> Result<StreamThread> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
@@ -439,7 +504,7 @@ fn spawn_cpal_input_thread(
     let join = thread::Builder::new()
         .name("echo-cpal-in".to_owned())
         .spawn(move || {
-            let init = open_cpal_streams(&mic_device, &source_type, paused, stopped, cmd_tx);
+            let init = open_cpal_streams(&mic_device, capture, paused, stopped, cmd_tx, warn);
             match init {
                 Ok(streams) => {
                     let _ = ready_tx.send(Ok(()));
@@ -647,99 +712,139 @@ impl AudioTestController {
 
 fn open_cpal_streams(
     mic_device: &str,
-    source_type: &str,
+    capture: CaptureOptions,
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<WorkerCmd>,
+    warn: impl Fn(String) + Send + 'static,
 ) -> Result<Vec<cpal::Stream>> {
     let host = cpal::default_host();
     let device = resolve_input_device(&host, mic_device)?;
-
-    #[cfg(target_os = "linux")]
-    let mut monitor = if source_type == "mixed" {
-        super::linux_monitor::MonitorCapture::open()
-            .inspect_err(|err| log::warn!("Cannot open the default system-audio monitor: {err}"))
-            .ok()
+    let mut streams = Vec::new();
+    let mut playback = if capture.mix_playback || capture.cancel_echo {
+        match open_playback_reference(&host, &device, &stopped, &mut streams) {
+            Ok(playback) => Some(playback),
+            Err(err) => {
+                log::warn!("Playback reference unavailable: {err:#}");
+                warn(format!("未能采集系统播放，本次只录制麦克风：{err}"));
+                None
+            }
+        }
     } else {
         None
     };
-    #[cfg(target_os = "linux")]
-    let has_monitor = monitor.is_some();
-    #[cfg(not(target_os = "linux"))]
-    let has_monitor = false;
+    if capture.cancel_echo && playback.is_some() {
+        cmd_tx
+            .send(WorkerCmd::EnableEchoCancellation)
+            .map_err(|_| anyhow::anyhow!("录音处理线程已结束"))?;
+    }
 
-    let mic_tx = cmd_tx.clone();
-    let mic_stream = build_input_stream(
-        &device,
-        paused.clone(),
-        stopped.clone(),
-        move |samples, paused| {
-            #[cfg(target_os = "linux")]
-            let system = if let Some(capture) = &mut monitor {
-                match capture.read((!paused).then_some(samples.len())) {
-                    Ok(system) if !paused => system.to_vec(),
-                    Ok(_) => Vec::new(),
-                    Err(err) => {
-                        log::warn!("System-audio monitor stopped: {err}");
-                        monitor = None;
-                        Vec::new()
-                    }
-                }
-            } else {
+    let mic_stream = build_input_stream(&device, paused, stopped, move |samples, paused| {
+        let system = match playback
+            .as_mut()
+            .map(|input| input.read((!paused).then_some(samples.len())))
+        {
+            Some(Ok(samples)) => samples,
+            Some(Err(err)) => {
+                log::warn!("System audio capture stopped: {err:#}");
+                warn("系统播放采集已中断，录音继续使用麦克风".to_owned());
+                playback = None;
+                let _ = cmd_tx.send(WorkerCmd::DisableEchoCancellation);
                 Vec::new()
-            };
-            #[cfg(not(target_os = "linux"))]
-            let system = Vec::new();
-            if !paused {
-                let _ = mic_tx.send(WorkerCmd::Mic { samples, system });
+            }
+            None => Vec::new(),
+        };
+        if !paused {
+            let _ = cmd_tx.send(WorkerCmd::Mic { samples, system });
+        }
+    })?;
+    mic_stream.play()?;
+    streams.push(mic_stream);
+    Ok(streams)
+}
+
+fn open_playback_reference(
+    host: &cpal::Host,
+    mic: &cpal::Device,
+    stopped: &Arc<AtomicBool>,
+    streams: &mut Vec<cpal::Stream>,
+) -> Result<PlaybackReference> {
+    #[cfg(target_os = "linux")]
+    let native_error = match super::linux_monitor::MonitorCapture::open() {
+        Ok(monitor) => return Ok(PlaybackReference::Monitor(monitor)),
+        Err(err) => anyhow::Error::new(err).context("无法打开 PipeWire / PulseAudio 播放监视流"),
+    };
+    #[cfg(target_os = "windows")]
+    let native_error = match (|| {
+        let device = host.default_output_device().context("没有默认播放设备")?;
+        let config = device.default_output_config()?;
+        open_loopback_stream(&device, config, stopped, streams)
+    })() {
+        Ok(playback) => return Ok(playback),
+        Err(err) => err.context("无法打开 WASAPI 系统回环输入"),
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let native_error = anyhow::anyhow!("未找到可用的 BlackHole / Loopback 虚拟输入");
+
+    let mic_name = mic.name().ok();
+    for device in host.input_devices()? {
+        let Ok(name) = device.name() else { continue };
+        if Some(&name) == mic_name.as_ref() || !super::devices::is_monitor_name(&name) {
+            continue;
+        }
+        if let Ok(config) = device.default_input_config()
+            && let Ok(playback) = open_loopback_stream(&device, config, stopped, streams)
+        {
+            return Ok(playback);
+        }
+    }
+    Err(native_error)
+}
+
+fn open_loopback_stream(
+    device: &cpal::Device,
+    config: cpal::SupportedStreamConfig,
+    stopped: &Arc<AtomicBool>,
+    streams: &mut Vec<cpal::Stream>,
+) -> Result<PlaybackReference> {
+    let (mut producer, consumer) = rtrb::RingBuffer::new(TARGET_SAMPLE_RATE as usize / 2);
+    let stream = build_configured_input_stream(
+        device,
+        config,
+        Arc::new(AtomicBool::new(false)),
+        stopped.clone(),
+        move |samples, _| {
+            for sample in samples {
+                if producer.push(sample).is_err() {
+                    break;
+                }
             }
         },
     )?;
-    mic_stream.play()?;
-    let mut streams = vec![mic_stream];
-
-    if source_type == "mixed" && !has_monitor {
-        // Keep support for virtual loopback devices when the direct monitor is unavailable.
-        if let Ok(devices) = host.input_devices() {
-            for dev in devices {
-                if let Ok(name) = dev.name() {
-                    let lower = name.to_ascii_lowercase();
-                    let is_monitor = lower.contains("monitor")
-                        || lower.contains("loopback")
-                        || lower.contains("blackhole");
-                    if is_monitor && name != device.name().unwrap_or_default() {
-                        if let Ok(mon_stream) = build_input_stream(
-                            &dev,
-                            paused.clone(),
-                            stopped.clone(),
-                            move |pcm, paused| {
-                                if !paused {
-                                    let _ = cmd_tx.send(WorkerCmd::Pcm(pcm));
-                                }
-                            },
-                        ) && mon_stream.play().is_ok()
-                        {
-                            streams.push(mon_stream);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(streams)
+    stream.play()?;
+    streams.push(stream);
+    Ok(PlaybackReference::Buffered(PlaybackBuffer::new(consumer)))
 }
 
 fn build_input_stream(
     device: &cpal::Device,
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
-    mut on_pcm: impl FnMut(Vec<f32>, bool) + Send + 'static,
+    on_pcm: impl FnMut(Vec<f32>, bool) + Send + 'static,
 ) -> Result<cpal::Stream> {
     let supported = device
         .default_input_config()
         .context("无法读取音频输入设备默认配置")?;
+    build_configured_input_stream(device, supported, paused, stopped, on_pcm)
+}
+
+fn build_configured_input_stream(
+    device: &cpal::Device,
+    supported: cpal::SupportedStreamConfig,
+    paused: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    mut on_pcm: impl FnMut(Vec<f32>, bool) + Send + 'static,
+) -> Result<cpal::Stream> {
     let sample_rate = supported.sample_rate().0;
     let channels = supported.channels() as usize;
     let sample_format = supported.sample_format();
@@ -934,7 +1039,11 @@ mod tests {
             false,
             SessionAudioWriter::create(data.path(), "switch-denoise").unwrap(),
             Box::new(TrackingAsr(captured.clone())),
-            None,
+            MicPipeline {
+                denoiser: None,
+                echo_canceller: None,
+                mix_playback: true,
+            },
             rx,
         )
         .unwrap();

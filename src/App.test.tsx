@@ -51,6 +51,11 @@ describe("Echo desktop application", () => {
     await app.waitUntil(() => app.texts().some((t) => t.includes("音频配置")));
     await app.waitFor("id:audio-test-card");
     await app.waitFor("id:audio-test-btn");
+    expect((await EchoNative.getConfig()).echoCancellation ?? null).toBeNull();
+    await app.press("id:echo-cancellation-off");
+    expect((await EchoNative.getConfig()).echoCancellation).toBe(false);
+    await app.press("id:echo-cancellation-auto");
+    expect((await EchoNative.getConfig()).echoCancellation ?? null).toBeNull();
     await app.press("id:mic-noise-on");
     expect((await EchoNative.getConfig()).micNoiseSuppression).toBe(true);
     await app.press("id:mic-noise-off");

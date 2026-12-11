@@ -260,6 +260,7 @@ impl EchoNative {
             merged
                 .mic_noise_suppression
                 .get_or_insert(cfg.mic_noise_suppression);
+            merged.echo_cancellation = merged.echo_cancellation.or(cfg.echo_cancellation);
             if merged.codec.is_none() {
                 merged.codec = Some(cfg.audio_codec.clone());
             }

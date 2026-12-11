@@ -29,6 +29,8 @@ pub struct AppConfig {
     pub mic_device: String,
     /// Enable GTCRN noise suppression on the microphone.
     pub mic_noise_suppression: bool,
+    /// Echo cancellation preference. None enables it automatically for mixed recordings.
+    pub echo_cancellation: Option<bool>,
     /// Single-session audio codec (`"FLAC 16kHz"`, `"OGG Vorbis"`, or `"WAV 16kHz"`).
     pub audio_codec: String,
     /// ASR engine mode (`"local"` or `"cloud"`).
@@ -65,6 +67,7 @@ impl Default for AppConfig {
             input_source: "mic".to_owned(),
             mic_device: "default".to_owned(),
             mic_noise_suppression: false,
+            echo_cancellation: None,
             audio_codec: "FLAC 16kHz".to_owned(),
             asr_mode: "local".to_owned(),
             local_model: "sensevoice".to_owned(),
@@ -301,6 +304,8 @@ pub struct StartSessionRequest {
     pub mic_device: Option<String>,
     /// Override the configured microphone noise suppression.
     pub mic_noise_suppression: Option<bool>,
+    /// Override the configured echo cancellation preference for this session.
+    pub echo_cancellation: Option<bool>,
     /// Optional codec override (`"FLAC 16kHz"`, `"WAV 16kHz"`, `"OGG Vorbis"`).
     pub codec: Option<String>,
     /// Optional ASR mode override (`"local"` or `"cloud"`).

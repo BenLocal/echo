@@ -23,6 +23,7 @@ import {
   cloudTestStatus,
   colors,
   devices,
+  echoCancellation,
   effectiveFinalColor,
   effectivePendingColor,
   finalCaptionColor,
@@ -489,6 +490,18 @@ function AudioPane() {
             options={[
               { value: "mic", label: "麦克风" },
               { value: "mixed", label: "系统 + 麦克风" },
+            ]}
+          />
+        </SettingsRow>
+
+        <SettingsRow label="回声消除" desc="自动模式下，系统声音与麦克风一起录制时开启。设置在下次录音生效">
+          <SegmentedGroup<"auto" | "off" | "on">
+            current={() => echoCancellation() === null ? "auto" : echoCancellation() ? "on" : "off"}
+            onSelect={(value) => void persistConfig({ echoCancellation: value === "auto" ? null : value === "on" })}
+            options={[
+              { value: "auto", label: "自动", testID: "echo-cancellation-auto" },
+              { value: "off", label: "关闭", testID: "echo-cancellation-off" },
+              { value: "on", label: "开启", testID: "echo-cancellation-on" },
             ]}
           />
         </SettingsRow>

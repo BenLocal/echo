@@ -31,6 +31,7 @@ export const autoLaunch = signal<boolean>(false);
 export const inputSource = signal<"mic" | "mixed">("mic");
 export const micDevice = signal<string>("default");
 export const micNoiseSuppression = signal(false);
+export const echoCancellation = signal<boolean | null>(null);
 export const audioCodec = signal<string>("FLAC 16kHz");
 export const asrMode = signal<"local" | "cloud">("local");
 export const localModel = signal<"sensevoice" | "paraformer">("sensevoice");
@@ -229,6 +230,7 @@ function applyConfigToSignals(cfg: AppConfig) {
   inputSource.set(cfg.inputSource === "mixed" ? "mixed" : "mic");
   micDevice.set(cfg.micDevice || "default");
   micNoiseSuppression.set(cfg.micNoiseSuppression);
+  echoCancellation.set(cfg.echoCancellation ?? null);
   audioCodec.set(cfg.audioCodec || "FLAC 16kHz");
   asrMode.set(cfg.asrMode === "cloud" ? "cloud" : "local");
   localModel.set(cfg.localModel === "paraformer" ? "paraformer" : "sensevoice");
@@ -256,6 +258,7 @@ function currentConfigSnapshot(): AppConfig {
     inputSource: inputSource(),
     micDevice: micDevice(),
     micNoiseSuppression: micNoiseSuppression(),
+    echoCancellation: echoCancellation(),
     audioCodec: audioCodec(),
     asrMode: asrMode(),
     localModel: localModel(),
@@ -356,6 +359,7 @@ export async function startRecording(simulateInput = false) {
     await stopAudioTest();
   }
   try {
+    await pendingConfigSave;
     const now = new Date();
     const hh = String(now.getHours()).padStart(2, "0");
     const mm = String(now.getMinutes()).padStart(2, "0");
