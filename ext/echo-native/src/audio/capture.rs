@@ -14,6 +14,7 @@ use crate::asr::cloud::CloudWsAsrEngine;
 use crate::asr::local::create_local_asr_engine;
 use crate::asr::worker::AsyncAsrWorker;
 use crate::asr::{AsrEngine, AsrOutput, AsrSink};
+use crate::audio::denoise::{MicDenoiser, mix_system_audio};
 use crate::audio::macos_perm::{
     MicPermission, diagnose_silent_input, ensure_mic_permission, inspect_input_hardware,
 };
@@ -29,7 +30,9 @@ use crate::types::{
 pub type EventEmitter = Arc<dyn Fn(NativeEvent) + Send + Sync>;
 
 enum WorkerCmd {
+    Mic { samples: Vec<f32>, system: Vec<i16> },
     Pcm(Vec<f32>),
+    SetMicDenoiser(Option<MicDenoiser>),
     Stop(mpsc::Sender<Result<(String, i64, i64)>>),
 }
 
@@ -60,6 +63,13 @@ pub struct RecordingController {
 }
 
 impl RecordingController {
+    pub(crate) fn set_mic_denoiser(&self, denoiser: Option<MicDenoiser>) -> Result<()> {
+        self.cmd_tx
+            .send(WorkerCmd::SetMicDenoiser(denoiser))
+            .map_err(|_| anyhow::anyhow!("录音处理线程已结束"))?;
+        Ok(())
+    }
+
     /// Starts a live or simulated recording session and returns its controller.
     pub fn start(
         data_dir: &Path,
@@ -88,6 +98,11 @@ impl RecordingController {
             .clone()
             .unwrap_or_else(|| "default".to_owned());
         let simulate = req.simulate_input.unwrap_or(false);
+        let denoiser = if req.mic_noise_suppression.unwrap_or(false) {
+            Some(MicDenoiser::new().context("无法启动麦克风降噪")?)
+        } else {
+            None
+        };
 
         let (bare_dev_host, active_dev_name) = if !simulate {
             let bare = match ensure_mic_permission() {
@@ -215,6 +230,7 @@ impl RecordingController {
             bare_dev_host,
             writer,
             asr,
+            denoiser,
             cmd_rx,
         )?;
 
@@ -326,6 +342,7 @@ fn spawn_processing_worker(
     bare_dev_host: bool,
     mut writer: SessionAudioWriter,
     mut asr: Box<dyn AsrEngine>,
+    mut denoiser: Option<MicDenoiser>,
     rx: mpsc::Receiver<WorkerCmd>,
 ) -> Result<JoinHandle<()>> {
     let handle = thread::Builder::new()
@@ -338,57 +355,71 @@ fn spawn_processing_worker(
             let mut warned_silence = false;
 
             while let Ok(cmd) = rx.recv() {
-                match cmd {
-                    WorkerCmd::Pcm(pcm_16k) => {
-                        if pcm_16k.is_empty() {
-                            continue;
-                        }
-                        if !seen_nonzero_audio && pcm_16k.iter().any(|&s| s.abs() > 1e-6) {
-                            seen_nonzero_audio = true;
-                        }
-                        i16_buf.clear();
-                        f32_to_i16(&pcm_16k, &mut i16_buf);
-                        if let Err(e) = writer.write_i16(&i16_buf) {
-                            log::error!("audio writer error: {e}");
-                        }
-                        if let Err(e) = asr.push_pcm(&pcm_16k) {
-                            log::warn!("ASR push_pcm error: {e}");
-                        }
-
-                        let elapsed_ms = writer.duration_ms();
-                        if !seen_nonzero_audio && !warned_silence && elapsed_ms >= 2000 {
-                            warned_silence = true;
-                            let issue = diagnose_silent_input(&device_name, bare_dev_host);
-                            emit_session_state(
-                                &emitter,
-                                &session_id,
-                                "warning",
-                                Some(issue.message),
-                            );
-                        }
-                        if last_level_emit.elapsed() >= Duration::from_millis(50) {
-                            last_level_emit = Instant::now();
-                            let level = (rms_level(&pcm_16k) * 4.2).clamp(0.0, 1.0);
-                            let ev = AudioLevelEvent { level, elapsed_ms };
-                            if let Ok(json) = serde_json::to_string(&ev) {
-                                emitter(NativeEvent {
-                                    topic: "audio_level",
-                                    json,
-                                });
-                            }
-                        }
-
-                        if last_db_progress.elapsed() >= Duration::from_secs(2) {
-                            last_db_progress = Instant::now();
-                            let _ = db.update_session_progress(&session_id, elapsed_ms);
+                let (pcm_16k, stop) = match cmd {
+                    WorkerCmd::Mic {
+                        mut samples,
+                        system,
+                    } => {
+                        if let Some(denoiser) = &mut denoiser {
+                            (denoiser.process(&samples, system), None)
+                        } else {
+                            mix_system_audio(&mut samples, system);
+                            (samples, None)
                         }
                     }
-                    WorkerCmd::Stop(reply) => {
-                        let _ = asr.finish();
-                        let result = writer.finalize(&data_dir, &session_id, &codec);
-                        let _ = reply.send(result);
-                        break;
+                    WorkerCmd::Pcm(samples) => (samples, None),
+                    WorkerCmd::SetMicDenoiser(next) => {
+                        let tail = denoiser.as_mut().map_or_else(Vec::new, MicDenoiser::flush);
+                        denoiser = next;
+                        (tail, None)
                     }
+                    WorkerCmd::Stop(reply) => (
+                        denoiser.as_mut().map_or_else(Vec::new, MicDenoiser::flush),
+                        Some(reply),
+                    ),
+                };
+
+                if !pcm_16k.is_empty() {
+                    if !seen_nonzero_audio && pcm_16k.iter().any(|&s| s.abs() > 1e-6) {
+                        seen_nonzero_audio = true;
+                    }
+                    i16_buf.clear();
+                    f32_to_i16(&pcm_16k, &mut i16_buf);
+                    if let Err(e) = writer.write_i16(&i16_buf) {
+                        log::error!("audio writer error: {e}");
+                    }
+                    if let Err(e) = asr.push_pcm(&pcm_16k) {
+                        log::warn!("ASR push_pcm error: {e}");
+                    }
+
+                    let elapsed_ms = writer.duration_ms();
+                    if !seen_nonzero_audio && !warned_silence && elapsed_ms >= 2000 {
+                        warned_silence = true;
+                        let issue = diagnose_silent_input(&device_name, bare_dev_host);
+                        emit_session_state(&emitter, &session_id, "warning", Some(issue.message));
+                    }
+                    if last_level_emit.elapsed() >= Duration::from_millis(50) {
+                        last_level_emit = Instant::now();
+                        let level = (rms_level(&pcm_16k) * 4.2).clamp(0.0, 1.0);
+                        let ev = AudioLevelEvent { level, elapsed_ms };
+                        if let Ok(json) = serde_json::to_string(&ev) {
+                            emitter(NativeEvent {
+                                topic: "audio_level",
+                                json,
+                            });
+                        }
+                    }
+                    if last_db_progress.elapsed() >= Duration::from_secs(2) {
+                        last_db_progress = Instant::now();
+                        let _ = db.update_session_progress(&session_id, elapsed_ms);
+                    }
+                }
+
+                if let Some(reply) = stop {
+                    let _ = asr.finish();
+                    let result = writer.finalize(&data_dir, &session_id, &codec);
+                    let _ = reply.send(result);
+                    break;
                 }
             }
         })?;
@@ -642,18 +673,25 @@ fn open_cpal_streams(
         &device,
         paused.clone(),
         stopped.clone(),
-        move |pcm, paused| {
+        move |samples, paused| {
             #[cfg(target_os = "linux")]
-            let mut pcm = pcm;
-            #[cfg(target_os = "linux")]
-            if let Some(capture) = &mut monitor
-                && let Err(err) = capture.mix(&mut pcm, paused)
-            {
-                log::warn!("System-audio monitor stopped: {err}");
-                monitor = None;
-            }
+            let system = if let Some(capture) = &mut monitor {
+                match capture.read((!paused).then_some(samples.len())) {
+                    Ok(system) if !paused => system.to_vec(),
+                    Ok(_) => Vec::new(),
+                    Err(err) => {
+                        log::warn!("System-audio monitor stopped: {err}");
+                        monitor = None;
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            #[cfg(not(target_os = "linux"))]
+            let system = Vec::new();
             if !paused {
-                let _ = mic_tx.send(WorkerCmd::Pcm(pcm));
+                let _ = mic_tx.send(WorkerCmd::Mic { samples, system });
             }
         },
     )?;
@@ -803,7 +841,10 @@ fn spawn_simulated_input_thread(
                     let s = amp * (2.0 * std::f32::consts::PI * 330.0 * t).sin();
                     pcm.push(s);
                 }
-                let _ = cmd_tx.send(WorkerCmd::Pcm(pcm));
+                let _ = cmd_tx.send(WorkerCmd::Mic {
+                    samples: pcm,
+                    system: Vec::new(),
+                });
                 tick += 1;
                 elapsed_ms += 50;
 
@@ -847,4 +888,94 @@ fn spawn_simulated_input_thread(
         stop_tx,
         join: Some(join),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct CapturedAsr {
+        samples: Vec<f32>,
+        finishes: usize,
+    }
+
+    struct TrackingAsr(Arc<Mutex<CapturedAsr>>);
+
+    impl AsrEngine for TrackingAsr {
+        fn start(&mut self, _sample_rate: u32) -> Result<()> {
+            Ok(())
+        }
+
+        fn push_pcm(&mut self, samples: &[f32]) -> Result<()> {
+            self.0.lock().unwrap().samples.extend_from_slice(samples);
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<()> {
+            self.0.lock().unwrap().finishes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn switching_gtcrn_keeps_the_same_asr_session_and_flushes_pending_samples() {
+        let data = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(data.path()).unwrap());
+        let captured = Arc::new(Mutex::new(CapturedAsr::default()));
+        let (tx, rx) = mpsc::channel();
+        let worker = spawn_processing_worker(
+            data.path().to_path_buf(),
+            db,
+            Arc::new(|_| {}),
+            "switch-denoise".to_owned(),
+            "WAV 16kHz".to_owned(),
+            "test".to_owned(),
+            false,
+            SessionAudioWriter::create(data.path(), "switch-denoise").unwrap(),
+            Box::new(TrackingAsr(captured.clone())),
+            None,
+            rx,
+        )
+        .unwrap();
+        let send = |system_sample| {
+            assert!(
+                tx.send(WorkerCmd::Mic {
+                    samples: vec![0.0; 800],
+                    system: vec![system_sample; 800],
+                })
+                .is_ok()
+            );
+        };
+
+        send(4096);
+        assert!(
+            tx.send(WorkerCmd::SetMicDenoiser(Some(MicDenoiser::new().unwrap())))
+                .is_ok()
+        );
+        send(8192);
+        assert!(tx.send(WorkerCmd::SetMicDenoiser(None)).is_ok());
+        send(16384);
+
+        let (reply, result) = mpsc::channel();
+        assert!(tx.send(WorkerCmd::Stop(reply)).is_ok());
+        let (path, _, duration) = result
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
+        let captured = captured.lock().unwrap();
+        assert_eq!(
+            captured.samples,
+            [vec![0.125; 800], vec![0.25; 800], vec![0.5; 800]].concat()
+        );
+        assert_eq!(captured.finishes, 1);
+        assert_eq!(duration, 150);
+        assert_eq!(
+            hound::WavReader::open(data.path().join(path))
+                .unwrap()
+                .duration(),
+            2400
+        );
+    }
 }

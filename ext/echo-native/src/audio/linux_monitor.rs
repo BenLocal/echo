@@ -36,28 +36,19 @@ impl MonitorCapture {
         })
     }
 
-    pub(super) fn mix(&mut self, mic: &mut [f32], paused: bool) -> alsa::Result<()> {
+    pub(super) fn read(&mut self, limit: Option<usize>) -> alsa::Result<&[i16]> {
         if self.pcm.state() == State::XRun {
             self.pcm.prepare()?;
             self.pcm.start()?;
         }
         let available = self.pcm.avail_update()?.max(0) as usize;
-        let frames = if paused {
-            available
-        } else {
-            available.min(mic.len())
-        };
+        let frames = limit.map_or(available, |limit| available.min(limit));
         if frames == 0 {
-            return Ok(());
+            return Ok(&[]);
         }
 
         self.samples.resize(frames, 0);
         let count = self.pcm.io_i16()?.readi(&mut self.samples)?;
-        if !paused {
-            for (mic, &system) in mic.iter_mut().zip(&self.samples[..count]) {
-                *mic = (*mic + f32::from(system) / 32768.0).clamp(-1.0, 1.0);
-            }
-        }
-        Ok(())
+        Ok(&self.samples[..count])
     }
 }

@@ -45,6 +45,10 @@ echo/
 - Rust 工具链（支持 `edition = 2024` 的 `rustc` / `cargo`）
 - macOS 需授予麦克风权限（`NSMicrophoneUsageDescription` 已写入 `nsh.json`）；Linux 建议具备 PipeWire / ALSA 音频环境。
 
+## 麦克风降噪
+
+在「设置 → 音频 → 麦克风降噪」可以开启 GTCRN。录音期间切换会更新当前会话的音频处理。本地模型随应用提供，麦克风先降噪再混音，录音和转写均使用处理后的音频。
+
 ## 开发、测试与打包
 
 仓库根目录提供 `Makefile`，默认限制 Rust 编译并发（`JOBS=2`，即 `CARGO_BUILD_JOBS=2` 与 `RAYON_NUM_THREADS=2`），避免本地编译占满机器资源。如需调整并发数，可在命令中传入 `JOBS=4`。

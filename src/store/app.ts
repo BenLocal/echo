@@ -30,6 +30,7 @@ export const keepInBackground = signal<boolean>(true);
 export const autoLaunch = signal<boolean>(false);
 export const inputSource = signal<"mic" | "mixed">("mic");
 export const micDevice = signal<string>("default");
+export const micNoiseSuppression = signal(false);
 export const audioCodec = signal<string>("FLAC 16kHz");
 export const asrMode = signal<"local" | "cloud">("local");
 export const localModel = signal<"sensevoice" | "paraformer">("sensevoice");
@@ -227,6 +228,7 @@ function applyConfigToSignals(cfg: AppConfig) {
   autoLaunch.set(cfg.autoLaunch);
   inputSource.set(cfg.inputSource === "mixed" ? "mixed" : "mic");
   micDevice.set(cfg.micDevice || "default");
+  micNoiseSuppression.set(cfg.micNoiseSuppression);
   audioCodec.set(cfg.audioCodec || "FLAC 16kHz");
   asrMode.set(cfg.asrMode === "cloud" ? "cloud" : "local");
   localModel.set(cfg.localModel === "paraformer" ? "paraformer" : "sensevoice");
@@ -253,6 +255,7 @@ function currentConfigSnapshot(): AppConfig {
     autoLaunch: autoLaunch(),
     inputSource: inputSource(),
     micDevice: micDevice(),
+    micNoiseSuppression: micNoiseSuppression(),
     audioCodec: audioCodec(),
     asrMode: asrMode(),
     localModel: localModel(),
@@ -266,16 +269,20 @@ function currentConfigSnapshot(): AppConfig {
   };
 }
 
+let pendingConfigSave = Promise.resolve();
+
 export async function persistConfig(patch?: Partial<AppConfig>) {
   if (patch) {
     applyConfigToSignals({ ...currentConfigSnapshot(), ...patch });
   }
-  try {
-    await EchoNative.saveConfig(currentConfigSnapshot());
-  } catch (e) {
-    console.warn("failed to persist config:", e);
-    showToast("设置保存失败");
-  }
+  const snapshot = currentConfigSnapshot();
+  pendingConfigSave = pendingConfigSave
+    .then(() => EchoNative.saveConfig(snapshot))
+    .catch((err) => {
+      console.warn("failed to persist config:", err);
+      showToast("设置保存失败");
+    });
+  await pendingConfigSave;
 }
 
 export async function refreshStorageAndModels() {
@@ -357,6 +364,7 @@ export async function startRecording(simulateInput = false) {
       title: `实时录音 ${hh}:${mm}`,
       sourceType: inputSource(),
       micDevice: micDevice(),
+      micNoiseSuppression: micNoiseSuppression(),
       codec: audioCodec(),
       asrMode: asrMode(),
       localModel: localModel(),

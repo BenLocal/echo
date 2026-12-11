@@ -51,6 +51,10 @@ describe("Echo desktop application", () => {
     await app.waitUntil(() => app.texts().some((t) => t.includes("音频配置")));
     await app.waitFor("id:audio-test-card");
     await app.waitFor("id:audio-test-btn");
+    await app.press("id:mic-noise-on");
+    expect((await EchoNative.getConfig()).micNoiseSuppression).toBe(true);
+    await app.press("id:mic-noise-off");
+    expect((await EchoNative.getConfig()).micNoiseSuppression).toBe(false);
 
     await app.press("id:settings-tab-asr");
     await app.waitUntil(() => app.texts().some((t) => t.includes("语音转写设置")));
@@ -65,6 +69,7 @@ describe("Echo desktop application", () => {
 
   test("searches recorded sessions, toggles playback mute, deletes segments, and exports", async () => {
     await EchoNative.init();
+    const config = await EchoNative.getConfig();
     const created = await EchoNative.startSession({
       title: "集成测试会话",
       sourceType: "mic",
@@ -73,8 +78,15 @@ describe("Echo desktop application", () => {
       localModel: "sensevoice",
       simulateInput: true,
     });
-    const polledSegs = await waitForSegments(created.id, 2);
-    expect(polledSegs.length).toBeGreaterThanOrEqual(2);
+    const engine = await EchoNative.getRecordingAsrEngine(created.id);
+    expect(engine).toBeTruthy();
+    await EchoNative.saveConfig({ ...config, micNoiseSuppression: true });
+    const enabled = await waitForSegments(created.id, 1);
+    expect(enabled.length).toBeGreaterThanOrEqual(1);
+    await EchoNative.saveConfig({ ...config, micNoiseSuppression: false });
+    expect(await EchoNative.getRecordingAsrEngine(created.id)).toBe(engine);
+    const disabled = await waitForSegments(created.id, enabled.length + 1);
+    expect(disabled.length).toBeGreaterThan(enabled.length);
     await EchoNative.stopSession(created.id);
     const finalSegs = await EchoNative.getSessionSegments(created.id);
 

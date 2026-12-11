@@ -169,9 +169,26 @@ impl EchoNative {
     pub async fn save_config(config: AppConfig) -> Result<(), String> {
         blocking(move || {
             let rt = runtime()?;
+            let recording = rt.recording.lock().unwrap();
             let mut current = rt.config.lock().unwrap();
+            let active_change = recording
+                .as_ref()
+                .filter(|_| current.mic_noise_suppression != config.mic_noise_suppression);
+            let denoiser = if active_change.is_some() && config.mic_noise_suppression {
+                Some(
+                    audio::denoise::MicDenoiser::new()
+                        .map_err(|err| format!("无法启动麦克风降噪: {err}"))?,
+                )
+            } else {
+                None
+            };
             save_config(&rt.data_dir, &config).map_err(|e| e.to_string())?;
             *current = config;
+            if let Some(recording) = active_change {
+                recording
+                    .set_mic_denoiser(denoiser)
+                    .map_err(|e| e.to_string())?;
+            }
             Ok(())
         })
         .await
@@ -226,11 +243,9 @@ impl EchoNative {
             if let Some(test_ctrl) = rt.audio_test.lock().unwrap().take() {
                 test_ctrl.stop();
             }
-            {
-                let mut rec_guard = rt.recording.lock().unwrap();
-                if let Some(prev) = rec_guard.take() {
-                    let _ = prev.stop(&rt.db, &rt.emitter());
-                }
+            let mut recording = rt.recording.lock().unwrap();
+            if let Some(prev) = recording.take() {
+                let _ = prev.stop(&rt.db, &rt.emitter());
             }
             rt.player.stop();
 
@@ -242,6 +257,9 @@ impl EchoNative {
             if merged.mic_device.is_none() {
                 merged.mic_device = Some(cfg.mic_device.clone());
             }
+            merged
+                .mic_noise_suppression
+                .get_or_insert(cfg.mic_noise_suppression);
             if merged.codec.is_none() {
                 merged.codec = Some(cfg.audio_codec.clone());
             }
@@ -327,7 +345,7 @@ impl EchoNative {
                 session_id.clone(),
             ) {
                 Ok(ctrl) => {
-                    *rt.recording.lock().unwrap() = Some(ctrl);
+                    *recording = Some(ctrl);
                     rt.db
                         .get_session(&session_id)
                         .map_err(|e| e.to_string())?

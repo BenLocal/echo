@@ -38,6 +38,7 @@ import {
   localModel,
   localModels,
   micDevice,
+  micNoiseSuppression,
   openDataFolder,
   optionalCloudProvider,
   pendingCaptionColor,
@@ -488,6 +489,17 @@ function AudioPane() {
             options={[
               { value: "mic", label: "麦克风" },
               { value: "mixed", label: "系统 + 麦克风" },
+            ]}
+          />
+        </SettingsRow>
+
+        <SettingsRow label="麦克风降噪" desc="使用 GTCRN 抑制环境噪声，录音期间也可切换">
+          <SegmentedGroup<"off" | "on">
+            current={() => (micNoiseSuppression() ? "on" : "off")}
+            onSelect={(value) => void persistConfig({ micNoiseSuppression: value === "on" })}
+            options={[
+              { value: "off", label: "关闭", testID: "mic-noise-off" },
+              { value: "on", label: "开启", testID: "mic-noise-on" },
             ]}
           />
         </SettingsRow>
