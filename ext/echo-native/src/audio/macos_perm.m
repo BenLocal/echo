@@ -18,20 +18,20 @@ int echo_macos_mic_auth_status(void) {
     return (int)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
 }
 
+static int echo_has_usage_description(NSString *key) {
+    id val = [[NSBundle mainBundle] objectForInfoDictionaryKey:key];
+    return [val isKindOfClass:[NSString class]] && [(NSString *)val length] > 0;
+}
+
 int echo_macos_has_mic_usage_desc(void) {
-    id val = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"];
-    if ([val isKindOfClass:[NSString class]] && [(NSString *)val length] > 0) {
-        return 1;
-    }
-    return 0;
+    return echo_has_usage_description(@"NSMicrophoneUsageDescription");
 }
 
 int echo_macos_system_audio_capture_status(void) {
-    if (@available(macOS 14.6, *)) {
-        id val = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSAudioCaptureUsageDescription"];
-        return [val isKindOfClass:[NSString class]] && [(NSString *)val length] > 0 ? 1 : -1;
-    }
-    return 0;
+    // The release runner links without the compiler runtime used by @available.
+    NSOperatingSystemVersion minimum = {14, 6, 0};
+    if (![[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:minimum]) return 0;
+    return echo_has_usage_description(@"NSAudioCaptureUsageDescription") ? 1 : -1;
 }
 
 int echo_macos_request_mic_access(void) {

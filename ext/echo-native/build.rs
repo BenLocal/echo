@@ -1,15 +1,15 @@
-use std::path::Path;
+use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(echo_iflytek)");
-    let entry = Path::new("../../crates/iflytek/src/echo_asr_plugin.rs");
+    // Use the current checkout, even when the compiled build script comes
+    // from a shared target directory. Track its absolute path in the fingerprint.
+    let crates =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../crates");
+    let entry = crates.join("iflytek/src/echo_asr_plugin.rs");
     let installed = entry.is_file();
     // Watch the existing parent while the local plugin checkout is absent.
-    let watch = if installed {
-        entry
-    } else {
-        Path::new("../../crates")
-    };
+    let watch = if installed { entry } else { crates };
     println!("cargo:rerun-if-changed={}", watch.display());
     if installed {
         println!("cargo:rustc-cfg=echo_iflytek");

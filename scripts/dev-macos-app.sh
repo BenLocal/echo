@@ -20,98 +20,69 @@ for arg in "$@"; do
 done
 
 HOST_BIN="$ROOT/target/debug/nsh-app-echo-native-macos-host"
-NEED_HOST_BUILD=0
-if [[ ! -x "$HOST_BIN" ]] \
-  || [[ "$(nm -gU "$HOST_BIN" 2>/dev/null | grep -c "echo_macos_mic_auth_status" || true)" -eq 0 ]] \
-  || [[ "$(nm -gU "$HOST_BIN" 2>/dev/null | grep -c "SherpaOnnxCreateOfflineRecognizer" || true)" -eq 0 ]] \
-  || [[ -n "$(find "$ROOT/ext/echo-native/src" "$ROOT/ext/echo-native/Cargo.toml" "$ROOT/ext/echo-native/build.rs" -type f -newer "$HOST_BIN" 2>/dev/null | head -n 1)" ]]; then
-  NEED_HOST_BUILD=1
+# Cargo fingerprints include path dependencies, build.rs inputs and the embedded
+# model. A source-directory timestamp check misses changed or removed plugins.
+MANIFEST="$ROOT/.nsh/rust-describe/Cargo.toml"
+if [[ ! -f "$MANIFEST" ]]; then
+  (cd "$ROOT" && "$NSH" check)
 fi
-
-if [[ "$NEED_HOST_BUILD" -eq 1 ]]; then
-  echo "Building updated macOS native host ($HOST_BIN)..."
-  if [[ ! -f "$ROOT/.nsh/rust-describe/Cargo.toml" ]]; then
-    "$NSH" check
-  fi
-  PATH="$HOME/.cargo/bin:$PATH" \
-  CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
-  RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-2}" \
-    cargo build \
-      --manifest-path "$ROOT/.nsh/rust-describe/Cargo.toml" \
-      -p nsh-app-echo-native-macos-host \
-      --target-dir "$ROOT/target"
-fi
+PATH="$HOME/.cargo/bin:$PATH" \
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
+RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-2}" \
+  cargo build --manifest-path "$MANIFEST" -p nsh-app-echo-native-macos-host --target-dir "$ROOT/target"
 
 APP_BUNDLE="$ROOT/.nsh/dev/EchoDev.app"
-APP_BIN="$APP_BUNDLE/Contents/MacOS/EchoDev"
-PLIST="$APP_BUNDLE/Contents/Info.plist"
-ENTITLEMENTS="$ROOT/.nsh/dev/entitlements.plist"
+# macOS ships a bash whose -nt comparison can miss two rebuilds within one
+# second. Check nanosecond timestamps and record success only after signing.
+python3 - "$ROOT" "$HOST_BIN" "$APP_BUNDLE" <<'PY'
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
 
-if [[ ! -x "$APP_BIN" || "$HOST_BIN" -nt "$APP_BIN" || ! -f "$PLIST" ]]; then
-  mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
-  cp "$HOST_BIN" "$APP_BIN"
-  chmod +x "$APP_BIN"
+root, host, bundle = map(Path, sys.argv[1:])
+contents = bundle / "Contents"
+binary = contents / "MacOS/EchoDev"
+plist = contents / "Info.plist"
+entitlements = bundle.parent / "entitlements.plist"
+stamp = bundle.parent / "signed"
+icon = root / "package/macos/Echo.app/Contents/Resources/AppIcon.icns"
+manifest = root / "nsh.json"
+inputs = [manifest, host, root / "scripts/dev-macos-app.sh"]
+if icon.is_file():
+    inputs.append(icon)
+if stamp.is_file() and os.access(binary, os.X_OK) and plist.is_file() and entitlements.is_file():
+    if max(p.stat().st_mtime_ns for p in inputs) <= stamp.stat().st_mtime_ns:
+        sys.exit(0)
 
-  if [[ -f "$ROOT/package/macos/Echo.app/Contents/Resources/AppIcon.icns" ]]; then
-    cp "$ROOT/package/macos/Echo.app/Contents/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
-  fi
-
-  cat > "$PLIST" <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>CFBundleDevelopmentRegion</key>
-	<string>en</string>
-	<key>CFBundleExecutable</key>
-	<string>EchoDev</string>
-	<key>CFBundleIdentifier</key>
-	<string>dev.echo.app.dev</string>
-	<key>CFBundleName</key>
-	<string>Echo Dev</string>
-	<key>CFBundleDisplayName</key>
-	<string>Echo Dev</string>
-	<key>CFBundlePackageType</key>
-	<string>APPL</string>
-	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
-	<key>CFBundleVersion</key>
-	<string>1</string>
-	<key>CFBundleSupportedPlatforms</key>
-	<array>
-		<string>MacOSX</string>
-	</array>
-	<key>LSMinimumSystemVersion</key>
-	<string>14.2</string>
-	<key>NSHighResolutionCapable</key>
-	<true/>
-	<key>NSPrincipalClass</key>
-	<string>NSApplication</string>
-	<key>CFBundleIconFile</key>
-	<string>AppIcon</string>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>Echo 需要访问麦克风以录制音频并生成实时字幕。</string>
-	<key>NSAudioCaptureUsageDescription</key>
-	<string>Echo 需要录制系统播放的音频，以转写电脑声音并消除麦克风中的回声。</string>
-	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Echo 使用语音识别以生成实时字幕。</string>
-</dict>
-</plist>
-EOF
-
-  cat > "$ENTITLEMENTS" <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>com.apple.security.device.audio-input</key>
-	<true/>
-</dict>
-</plist>
-EOF
-
-  codesign --force --sign - --entitlements "$ENTITLEMENTS" "$APP_BUNDLE" >/dev/null
-fi
+binary.parent.mkdir(parents=True, exist_ok=True)
+(contents / "Resources").mkdir(exist_ok=True)
+shutil.copy(host, binary)
+if icon.is_file():
+    shutil.copy(icon, contents / "Resources")
+app = json.loads(manifest.read_text())
+plist.write_bytes(plistlib.dumps({
+    **app["macos"]["infoPlist"],
+    "CFBundleDevelopmentRegion": "en",
+    "CFBundleExecutable": "EchoDev",
+    "CFBundleIdentifier": app["id"] + ".dev",
+    "CFBundleName": "Echo Dev",
+    "CFBundleDisplayName": "Echo Dev",
+    "CFBundlePackageType": "APPL",
+    "CFBundleShortVersionString": app["version"],
+    "CFBundleVersion": str(app["build"]),
+    "CFBundleSupportedPlatforms": ["MacOSX"],
+    "NSHighResolutionCapable": True,
+    "NSPrincipalClass": "NSApplication",
+    "CFBundleIconFile": "AppIcon",
+}))
+entitlements.write_bytes(plistlib.dumps(app["macos"]["entitlements"]))
+subprocess.run(["codesign", "--force", "--sign", "-", "--entitlements", entitlements, bundle], check=True)
+stamp.touch()
+PY
 
 if [[ "$PREPARE_ONLY" -eq 1 ]]; then
   echo "Prepared dev bundle: $APP_BUNDLE"
