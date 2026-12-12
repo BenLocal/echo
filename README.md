@@ -5,11 +5,13 @@
 ## 功能概览
 
 - **悬浮实时字幕条（Caption HUD）**：支持始终置顶、跨工作区显示、实时音频电平表、S/M/L 字号切换、透明/实色背景切换，以及已确定/待确定字幕分色预览与自定义配色。
-- **单场单文件录音与崩溃恢复**：通过 `cpal` 采集系统音频或麦克风，统一重采样为 16 kHz 单声道并实时写入 `.pcm.part`；结束时封装为单个 `.flac`（或 `.wav`）音频文件。若应用意外退出，下次启动会自动将未封口文件恢复并补写 `recovered` 会话。
-- **实时转写引擎**：内建基于能量与静音阈值的本地 VAD 分段引擎，并预留 SenseVoice Small / Paraformer Streaming 本地模型检测。云端模式支持 FunASR、Deepgram Nova-2 和可选的讯飞 IST V2。
-- **波形回放与精确跳转**：由 `symphonia` 计算 136 柱形波形并支持毫秒级定位（`SeekMode::Accurate`）、点击/拖拽波形条跳转、点击字幕时间戳跳转、快进/快退 5 秒与倍速播放。
-- **全文检索与书签整理**：使用 SQLite WAL 与 FTS5 `trigram` 索引对历史转写内容全文检索（少于 3 个字符自动回退至 `LIKE` 匹配），支持按句打书签、只看书签过滤、内联重命名与关键词高亮。
+- **单场单文件录音与崩溃恢复**　应用将音频转换为 16 kHz 单声道。FLAC 录制时分块编码，保留原始 `.pcm.part` 以便恢复。WAV 直接写入 `.wav.part`，停止时补写文件头。下次启动也能恢复旧版的临时录音。支持回放 Ogg Vorbis，选择 OGG 录音时沿用 FLAC 编码。
+- **实时转写引擎**　本地支持 SenseVoice Small 和 Paraformer Streaming，缺少模型时回退到语音活动检测。云端支持 FunASR、Deepgram Nova-2 和可选的讯飞 IST V2。
+- **波形回放与精确跳转**　新录音内嵌 136 栏波形，旧录音按需解码。支持拖动波形、点击字幕时间戳、快进或快退 5 秒和倍速播放。
+- **全文检索与书签整理**　支持按标题或转写内容检索、按句打书签、只看书签、重命名与关键词高亮。SQLite 结合 FTS5 和原文匹配处理长短关键词，支持单字和句尾检索。
 - **多格式导出与系统托盘**：支持导出 Markdown、SRT 字幕、纯文本并复制到剪贴板或保存到本地；支持暗黑/浅色主题、系统菜单栏托盘常驻与全局快捷键。
+
+转写短时跟不上录音时，应用会先缓冲待识别的音频。积压超过内存限额后，会使用系统临时目录，排空或退出时释放。磁盘空间不足时，应用会提示转写异常并尽量继续保存录音。
 
 ## 技术架构
 
@@ -32,7 +34,7 @@ echo/
     └── src/
         ├── db/                 # SQLite WAL + FTS5 trigram 存储层
         ├── audio/              # cpal 采集、重采样、FLAC/WAV 写入与崩溃恢复
-        ├── asr/                # VAD 分段、本地占位引擎、FunASR/Deepgram WS
+        ├── asr/                # VAD 分段、本地模型、FunASR/Deepgram WS
         ├── player/             # symphonia 波形计算、解码与精确跳转回放
         ├── export/             # MD / SRT / TXT 导出格式化
         ├── config.rs           # 数据目录解析与 config.json 原子读写
@@ -47,7 +49,7 @@ echo/
 
 ## 麦克风降噪
 
-在「设置 → 音频 → 麦克风降噪」可以开启 GTCRN。录音期间切换会更新当前会话的音频处理。本地模型随应用提供，麦克风先降噪再混音，录音和转写均使用处理后的音频。
+在「设置 → 音频 → 麦克风降噪」可以开启 GTCRN。录音期间切换会更新当前会话的音频处理。[本地模型及其校验方法](assets/gtcrn/README.md)随应用源码提供，麦克风先降噪再混音，录音和转写均使用处理后的音频。
 
 「设置 → 音频 → 回声消除」默认使用自动模式，选择「系统 + 麦克风」时启用 WebRTC AEC3。Echo 先用系统播放流去除麦克风中的外放成分，再把系统流混入录音。手动切换回声消除会在下次录音生效。
 
@@ -70,10 +72,12 @@ make dev-app
 # 静态类型检查与 Rust 模块检查
 make check
 
-# 运行全部测试（Rust 单元测试 + 隔离临时目录的 UI 集成测试）
+# 运行常规原生测试与使用临时数据目录的无头桌面测试
 make test
+# 使用发布模式重跑同一套测试
+make test-release
 
-# 分别运行 Rust 测试或 UI 测试
+# 只运行 Rust 测试，或通过 NSH 运行包括桌面用例的套件
 make test-rust
 make test-ui
 
@@ -86,6 +90,8 @@ make package-windows    # 输出到 package/windows/
 # 清理生成产物
 make clean
 ```
+
+[性能与回归验证](docs/verification.md) 记录了测试条件、已知代价、历史修复对应的属性测试，以及各项证明的适用范围。运行 `make bench` 可以测量当前版本，`make bench BASE=241fc96 RUNS=3` 会交替测量基线和当前版本。用 `make bench-queue` 单测识别积压，指定本地模型目录后用 `make bench-model` 对照 SenseVoice 事件和耗时。`make prove` 和 `make prove-rust` 分别检查约束模型和原生帧运算。
 
 ## 快捷键
 
