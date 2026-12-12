@@ -7,48 +7,103 @@ import {
   type AudioTestStatusDto,
   type ExportPreviewDto,
   type LocalModelDto,
-  type SearchHitDto,
   type SegmentDto,
   type SessionSummary,
   type StorageStatsDto,
 } from "echo-native";
 import { palette } from "./theme";
+import {
+  acceptsProgress, appendFinal, clamp, commandQueue, latestRequest, TranscriptEdits,
+  nextSecond, opacityPercent, segmentLookup,
+} from "./timeline";
 
 export type SettingsTab = "general" | "audio" | "asr" | "storage";
 export type RecState = "idle" | "recording" | "paused";
 export type HudSize = "sm" | "md" | "lg";
 export type ExportFormat = "md" | "srt" | "txt";
 
-// Configuration signals
-export const theme = signal<"dark" | "light">("dark");
-export const hudSize = signal<HudSize>("md");
-export const hudSolid = signal<boolean>(false);
-const hudTranslucentOpacity = signal<number | null>(null);
-export const finalCaptionColor = signal<string | null>(null);
-export const pendingCaptionColor = signal<string | null>(null);
-export const keepInBackground = signal<boolean>(true);
-export const autoLaunch = signal<boolean>(false);
-export const inputSource = signal<"mic" | "mixed">("mic");
-export const micDevice = signal<string>("default");
-export const micNoiseSuppression = signal(false);
-export const echoCancellation = signal<boolean | null>(null);
-export const audioCodec = signal<string>("FLAC 16kHz");
-export const asrMode = signal<"local" | "cloud">("local");
-export const localModel = signal<"sensevoice" | "paraformer">("sensevoice");
-export const vadSilenceMs = signal<number>(800);
 export const builtinCloudProviders = ["FunASR WS", "Deepgram WS"] as const;
-export const cloudProvider = signal<string>(builtinCloudProviders[0]);
-export const cloudEndpoint = signal<string>("wss://dashscope.aliyuncs.com/api-ws/v1/inference");
-export const cloudApiKey = signal<string>("");
+
+function normalizeConfig(cfg: Partial<AppConfig>) {
+  return {
+    theme: cfg.theme === "light" ? "light" : "dark",
+    hudSize: cfg.hudSize === "sm" || cfg.hudSize === "lg" ? cfg.hudSize : "md",
+    hudSolid: Boolean(cfg.hudSolid),
+    hudTranslucentOpacity: cfg.hudTranslucentOpacity == null
+      ? null : Math.min(opacityPercent(cfg.hudTranslucentOpacity), 99),
+    finalCaptionColor: cfg.finalCaptionColor ?? null,
+    pendingCaptionColor: cfg.pendingCaptionColor ?? null,
+    keepInBackground: cfg.keepInBackground ?? true,
+    autoLaunch: cfg.autoLaunch ?? false,
+    inputSource: cfg.inputSource === "mixed" ? "mixed" : "mic",
+    micDevice: cfg.micDevice || "default",
+    micNoiseSuppression: cfg.micNoiseSuppression ?? false,
+    echoCancellation: cfg.echoCancellation ?? null,
+    audioCodec: cfg.audioCodec || "FLAC 16kHz",
+    asrMode: cfg.asrMode === "cloud" ? "cloud" : "local",
+    localModel: cfg.localModel === "paraformer" ? "paraformer" : "sensevoice",
+    vadSilenceMs: cfg.vadSilenceMs || 800,
+    cloudProvider: cfg.cloudProvider || builtinCloudProviders[0],
+    cloudEndpoint: cfg.cloudEndpoint ?? "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
+    cloudApiKey: cfg.cloudApiKey ?? "",
+    iflytekEndpoint: cfg.iflytekEndpoint ?? "",
+    iflytekApiKey: cfg.iflytekApiKey ?? "",
+    iflytekApiSecret: cfg.iflytekApiSecret ?? "",
+  } as const satisfies AppConfig;
+}
+
+// Apply a settings snapshot atomically. Subscribers still see only their own field.
+const config = signal(normalizeConfig({}));
+const field = <K extends keyof ReturnType<typeof normalizeConfig>>(key: K) => computed(() => config()[key]);
+export const theme = field("theme");
+export const hudSize = field("hudSize");
+export const hudSolid = field("hudSolid");
+const hudTranslucentOpacity = field("hudTranslucentOpacity");
+export const finalCaptionColor = field("finalCaptionColor");
+export const pendingCaptionColor = field("pendingCaptionColor");
+export const keepInBackground = field("keepInBackground");
+export const autoLaunch = field("autoLaunch");
+export const inputSource = field("inputSource");
+export const micDevice = field("micDevice");
+export const micNoiseSuppression = field("micNoiseSuppression");
+export const echoCancellation = field("echoCancellation");
+export const audioCodec = field("audioCodec");
+export const asrMode = field("asrMode");
+export const localModel = field("localModel");
+export const vadSilenceMs = field("vadSilenceMs");
+export const cloudProvider = field("cloudProvider");
 export const optionalCloudProvider = signal<string | null>(null);
 export const usesOptionalCloudProvider = () => cloudProvider() === optionalCloudProvider();
 export const cloudProviderSupported = () => {
   const name = cloudProvider().toLowerCase();
   return usesOptionalCloudProvider() || name.includes("funasr") || name.includes("deepgram");
 };
-export const iflytekEndpoint = signal("");
-export const iflytekApiKey = signal("");
-export const iflytekApiSecret = signal("");
+
+// The editor, connection test and recording request resolve the same fields.
+// A provider switch must never reuse the other provider's credentials.
+const cloudFields = () => usesOptionalCloudProvider()
+  ? { cloudEndpoint: "iflytekEndpoint", cloudApiKey: "iflytekApiKey", cloudApiSecret: "iflytekApiSecret" } as const
+  : { cloudEndpoint: "cloudEndpoint", cloudApiKey: "cloudApiKey", cloudApiSecret: null } as const;
+
+export const cloudConnection = computed(() => {
+  const { cloudEndpoint, cloudApiKey, cloudApiSecret } = cloudFields();
+  const cfg = config();
+  return {
+    cloudProvider: cfg.cloudProvider,
+    cloudEndpoint: cfg[cloudEndpoint],
+    cloudApiKey: cfg[cloudApiKey],
+    cloudApiSecret: cloudApiSecret ? cfg[cloudApiSecret] : undefined,
+  };
+});
+
+const beginCloudTest = latestRequest();
+export function setCloudField(key: keyof ReturnType<typeof cloudConnection>, value: string) {
+  const field = key === "cloudProvider" ? key : cloudFields()[key];
+  if (!field) return;
+  beginCloudTest();
+  cloudTestStatus.set(null);
+  void persistConfig({ [field]: value });
+}
 
 // Shell visibility signals
 export const mainWindowOpen = signal<boolean>(true);
@@ -69,7 +124,9 @@ export const sessions = signal<SessionSummary[]>([]);
 export const activeSessionId = signal<string | null>(null);
 export const segments = signal<SegmentDto[]>([]);
 export const searchQuery = signal<string>("");
-export const searchHits = signal<SearchHitDto[]>([]);
+// Keep the last completed search visible while a newer input is pending.
+export const matchedQuery = signal("");
+export const snippets = signal(new Map<string, string>());
 export const onlyBookmarked = signal<boolean>(false);
 export const waveformBars = signal<number[]>(new Array(136).fill(0.14));
 
@@ -80,17 +137,17 @@ const recElapsedSeconds = signal(0);
 export const recElapsedText = computed(() => formatTime(recElapsedSeconds() * 1000, false));
 export const audioLevel = signal<number>(0);
 export const interimText = signal<string>("");
-export const interimUtteranceId = signal<string>("");
+let interimUtteranceId = "";
 export const interimStartMs = signal<number>(0);
 
 // Playback signals
 export const isPlaying = signal<boolean>(false);
-export const isScrubbing = signal<boolean>(false);
-export const playbackSessionId = signal<string | null>(null);
+export const scrubRatio = signal<number | null>(null);
+export const isScrubbing = computed(() => scrubRatio() !== null);
 export const currentMs = signal<number>(0);
 export const playbackRate = signal<number>(1.0);
 export const playbackVolume = signal<number>(1.0);
-export const playbackMuted = signal<boolean>(false);
+export const playbackMuted = computed(() => playbackVolume() <= 0.001);
 
 // System & storage metadata signals
 export const devices = signal<AudioDeviceDto[]>([]);
@@ -106,19 +163,21 @@ export const storageStats = signal<StorageStatsDto>({
 });
 export const localModels = signal<LocalModelDto[]>([]);
 export const cloudTestStatus = signal<string | null>(null);
-export const appReady = signal<boolean>(false);
 
 // Live audio input test signals
-export const audioTestActive = signal<boolean>(false);
-export const audioTestLevel = signal<number>(0);
-export const audioTestPeak = signal<number>(0);
-export const audioTestDb = signal<number>(-96);
-export const audioTestHasSignal = signal<boolean>(false);
-export const audioTestElapsedMs = signal<number>(0);
+type TestMeter = {
+  level: number;
+  db: number;
+  hasSignal: boolean;
+  elapsedMs: number;
+  warningBadge?: string | null;
+  warningMessage?: string | null;
+};
+const quiet: TestMeter = { level: 0, db: -96, hasSignal: false, elapsedMs: 0 };
+export const audioTestMeter = signal(quiet);
+export const audioTestActive = signal(false);
 export const audioTestInfo = signal<AudioTestStatusDto | null>(null);
 export const audioTestError = signal<string | null>(null);
-export const audioTestWarningBadge = signal<string | null>(null);
-export const audioTestWarningMessage = signal<string | null>(null);
 
 // Derived theme helpers
 export const colors = computed(() => palette(theme()));
@@ -144,23 +203,8 @@ export const activeSession = computed<SessionSummary | null>(() => {
   return list.find((s) => s.id === id) ?? list[0];
 });
 
-export const recordingSession = computed<SessionSummary | null>(() => {
-  const id = recSessionId();
-  if (!id) return null;
-  return sessions().find((s) => s.id === id) ?? null;
-});
-
-export const currentPlayingSegmentId = computed<number | null>(() => {
-  const ms = currentMs();
-  const list = segments();
-  for (let i = 0; i < list.length; i++) {
-    const seg = list[i];
-    if (ms >= seg.startMs && ms <= seg.endMs) {
-      return seg.id;
-    }
-  }
-  return null;
-});
+const lookup = computed(() => segmentLookup(segments()));
+export const currentPlayingSegmentId = computed(() => lookup()(currentMs()));
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 export function showToast(msg: string) {
@@ -194,93 +238,36 @@ export function formatBytes(bytes: number): string {
   return idx === 0 ? `${val} B` : `${val.toFixed(1)} ${units[idx]}`;
 }
 
-export function formatDateGroup(startedAtMs: number): "今天" | "昨天" | "更早" {
-  const d = new Date(startedAtMs);
-  const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const startOfYesterday = startOfToday - 86_400_000;
-  if (d.getTime() >= startOfToday) return "今天";
-  if (d.getTime() >= startOfYesterday) return "昨天";
-  return "更早";
+function clockTime(d: Date) {
+  return [d.getHours(), d.getMinutes()].map(n => String(n).padStart(2, "0")).join(":");
+}
+
+export function formatDateGroup(startedAtMs: number, now = new Date()): "今天" | "昨天" | "更早" {
+  // Local days can contain more or less than 24 hours.
+  const midnight = (daysAgo: number) =>
+    new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo).getTime();
+  return startedAtMs >= midnight(0) ? "今天" : startedAtMs >= midnight(1) ? "昨天" : "更早";
 }
 
 export function formatDateLabel(startedAtMs: number): string {
-  const d = new Date(startedAtMs);
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
+  const date = new Date(startedAtMs);
   const group = formatDateGroup(startedAtMs);
-  if (group === "今天") return `今天 ${hh}:${mm}`;
-  if (group === "昨天") return `昨天 ${hh}:${mm}`;
-  return `${d.getMonth() + 1}月${d.getDate()}日 ${hh}:${mm}`;
+  const day = group === "更早" ? `${date.getMonth() + 1}月${date.getDate()}日` : group;
+  return `${day} ${clockTime(date)}`;
 }
 
-function applyConfigToSignals(cfg: AppConfig) {
-  const nextTheme = cfg.theme === "light" ? "light" : "dark";
-  theme.set(nextTheme);
-  setColorScheme(nextTheme);
-  hudSize.set(cfg.hudSize === "sm" || cfg.hudSize === "lg" ? cfg.hudSize : "md");
-  hudSolid.set(Boolean(cfg.hudSolid));
-  hudTranslucentOpacity.set(
-    cfg.hudTranslucentOpacity == null ? null : Math.min(cfg.hudTranslucentOpacity, 99),
-  );
-  finalCaptionColor.set(cfg.finalCaptionColor ?? null);
-  pendingCaptionColor.set(cfg.pendingCaptionColor ?? null);
-  keepInBackground.set(cfg.keepInBackground);
-  autoLaunch.set(cfg.autoLaunch);
-  inputSource.set(cfg.inputSource === "mixed" ? "mixed" : "mic");
-  micDevice.set(cfg.micDevice || "default");
-  micNoiseSuppression.set(cfg.micNoiseSuppression);
-  echoCancellation.set(cfg.echoCancellation ?? null);
-  audioCodec.set(cfg.audioCodec || "FLAC 16kHz");
-  asrMode.set(cfg.asrMode === "cloud" ? "cloud" : "local");
-  localModel.set(cfg.localModel === "paraformer" ? "paraformer" : "sensevoice");
-  vadSilenceMs.set(cfg.vadSilenceMs || 800);
-  cloudProvider.set(cfg.cloudProvider || "FunASR WS");
-  cloudEndpoint.set(
-    cfg.cloudEndpoint || "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
-  );
-  cloudApiKey.set(cfg.cloudApiKey || "");
-  iflytekEndpoint.set(cfg.iflytekEndpoint ?? "");
-  iflytekApiKey.set(cfg.iflytekApiKey ?? "");
-  iflytekApiSecret.set(cfg.iflytekApiSecret ?? "");
-}
-
-function currentConfigSnapshot(): AppConfig {
-  return {
-    theme: theme(),
-    hudSize: hudSize(),
-    hudSolid: hudSolid(),
-    hudTranslucentOpacity: hudTranslucentOpacity(),
-    finalCaptionColor: finalCaptionColor(),
-    pendingCaptionColor: pendingCaptionColor(),
-    keepInBackground: keepInBackground(),
-    autoLaunch: autoLaunch(),
-    inputSource: inputSource(),
-    micDevice: micDevice(),
-    micNoiseSuppression: micNoiseSuppression(),
-    echoCancellation: echoCancellation(),
-    audioCodec: audioCodec(),
-    asrMode: asrMode(),
-    localModel: localModel(),
-    vadSilenceMs: vadSilenceMs(),
-    cloudProvider: cloudProvider(),
-    cloudEndpoint: cloudEndpoint(),
-    cloudApiKey: cloudApiKey(),
-    iflytekEndpoint: iflytekEndpoint(),
-    iflytekApiKey: iflytekApiKey(),
-    iflytekApiSecret: iflytekApiSecret(),
-  };
-}
-
+const beginSave = latestRequest();
 let pendingConfigSave = Promise.resolve();
+// Serialize the initial OS read with clicks and drain both before quitting.
+const enqueueLogin = commandQueue();
 
 export async function persistConfig(patch?: Partial<AppConfig>) {
-  if (patch) {
-    applyConfigToSignals({ ...currentConfigSnapshot(), ...patch });
-  }
-  const snapshot = currentConfigSnapshot();
+  const snapshot = patch ? normalizeConfig({ ...config(), ...patch }) : config();
+  if (snapshot.theme !== theme()) setColorScheme(snapshot.theme);
+  config.set(snapshot);
+  const latest = beginSave();
   pendingConfigSave = pendingConfigSave
-    .then(() => EchoNative.saveConfig(snapshot))
+    .then(() => latest() ? EchoNative.saveConfig(snapshot) : undefined)
     .catch((err) => {
       console.warn("failed to persist config:", err);
       showToast("设置保存失败");
@@ -301,135 +288,202 @@ export async function refreshStorageAndModels() {
   }
 }
 
-export async function loadSessions(query?: string) {
-  const q = query !== undefined ? query : searchQuery();
-  const list = await EchoNative.listSessions(q.trim() ? q.trim() : null, 200, 0);
-  sessions.set(list);
-  if (q.trim()) {
-    const hits = await EchoNative.searchSegments(q.trim(), null);
-    searchHits.set(hits);
-  } else {
-    searchHits.set([]);
-  }
-  const curId = activeSessionId();
-  if (!curId || !list.some((s) => s.id === curId)) {
-    if (list.length > 0) {
-      await selectSession(list[0].id);
-    } else {
-      activeSessionId.set(null);
-      segments.set([]);
-      waveformBars.set(new Array(136).fill(0.12));
+const beginSearch = latestRequest();
+let sessionRevision = 0;
+const beginSelection = latestRequest();
+const edits = new TranscriptEdits();
+// A history query may observe an insert before its final notification or
+// return an older snapshot afterwards, even when another session is open.
+const liveIds = new Set<number>();
+const finalizedUtterances = new Set<string>();
+let openingTranscripts: (() => void)[] | null = null;
+let liveDuration = 0;
+
+function resetTranscript() {
+  liveIds.clear();
+  finalizedUtterances.clear();
+  liveDuration = 0;
+  interimText.set("");
+  interimUtteranceId = "";
+}
+
+function withProgress(s: SessionSummary): SessionSummary {
+  if (s.id !== recSessionId()) return s;
+  return {
+    ...s,
+    segmentCount: Math.max(s.segmentCount, liveIds.size),
+    durationMs: Math.max(s.durationMs, liveDuration),
+  };
+}
+
+let playbackRequest = 0;
+const beginPreview = latestRequest();
+const enqueueSearch = commandQueue();
+let pendingPlayback = Promise.resolve();
+
+function updateSession(id: string, update: (s: SessionSummary) => SessionSummary) {
+  sessions.update((list) => list.map((s) => s.id === id ? update(s) : s));
+}
+
+export async function loadSessions(query = searchQuery()) {
+  const latest = beginSearch();
+  const q = query.trim();
+  // Publish the results and their query together. Only the SQLite search
+  // is serialized, so a slow waveform cannot delay the next search.
+  let selection: Promise<void> | undefined;
+  await enqueueSearch(async () => {
+    while (latest()) {
+      const revision = sessionRevision;
+      const { sessions: list, hits } = q
+        ? await EchoNative.searchArchive(q)
+        : { sessions: await EchoNative.listSessions(null, 200, 0), hits: [] };
+      // A stop or rename may have committed while this read was in flight.
+      if (revision !== sessionRevision) continue;
+      if (!latest()) return;
+      sessions.set(recSessionId() ? list.map(withProgress) : list);
+      const first = new Map<string, string>();
+      for (const { sessionId, text } of hits) {
+        if (!first.has(sessionId)) first.set(sessionId, text);
+      }
+      snippets.set(first);
+      if (!list.some(s => s.id === activeSessionId())) {
+        selection = selectSession(list[0]?.id ?? null);
+      }
+      matchedQuery.set(q);
+      return;
     }
-  }
+  });
+  await selection;
 }
 
-export async function selectSession(sessionId: string) {
-  if (!sessionId) return;
-  activeSessionId.set(sessionId);
-  if (playbackSessionId() !== sessionId && isPlaying()) {
-    await EchoNative.pausePlayback().catch(() => {});
-    isPlaying.set(false);
+function resetSelection(id: string | null) {
+  playbackRequest++;
+  if (!recSessionId()) edits.clear();
+  scrubRatio.set(null);
+  activeSessionId.set(id);
+  isPlaying.set(false);
+  currentMs.set(0);
+  segments.set([]);
+  waveformBars.set(new Array(136).fill(0.12));
+}
+
+export async function selectSession(id: string | null) {
+  const latest = beginSelection();
+  if (id !== activeSessionId()) {
+    if (activeSessionId()) pausePlayback();
+    resetSelection(id);
   }
-  playbackSessionId.set(sessionId);
-  const [segs, bars] = await Promise.all([
-    EchoNative.getSessionSegments(sessionId),
-    EchoNative.getWaveform(sessionId, 136),
+  if (!id) return;
+  const before = segments();
+  const cursor = currentMs();
+  await Promise.all([
+    EchoNative.getSessionSegments(id).then((snapshot) => {
+      if (!latest()) return;
+      const rows = edits.merge(snapshot, before, segments());
+      segments.set(rows);
+      if (id === recSessionId()) {
+        for (const row of rows) liveIds.add(row.id);
+        updateSession(id, withProgress);
+      }
+      if (!isPlaying() && !isScrubbing() && currentMs() === cursor) {
+        currentMs.set(rows[0]?.startMs ?? 0);
+      }
+    }),
+    EchoNative.getWaveform(id, 136).then((bars) => {
+      if (latest()) waveformBars.set(bars.length ? bars : new Array(136).fill(0.12));
+    }),
   ]);
-  segments.set(segs);
-  waveformBars.set(bars.length ? bars : new Array(136).fill(0.12));
-  currentMs.set(segs.length > 0 ? segs[0].startMs : 0);
 }
 
-let searchTimer: ReturnType<typeof setTimeout> | undefined;
 export function updateSearchQuery(value: string) {
   searchQuery.set(value);
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => {
-    void loadSessions(value);
-  }, 120);
+  void loadSessions(value).catch((error) => console.warn("Failed to search", error));
 }
 
-export async function startRecording(simulateInput = false) {
-  if (recState() !== "idle") return;
-  if (asrMode() === "cloud" && !cloudProviderSupported()) {
-    showToast("此版本不支持所选的云端转写服务");
-    return;
-  }
-  if (audioTestActive()) {
-    await stopAudioTest();
-  }
-  try {
-    await pendingConfigSave;
-    const now = new Date();
-    const hh = String(now.getHours()).padStart(2, "0");
-    const mm = String(now.getMinutes()).padStart(2, "0");
-    const optional = usesOptionalCloudProvider();
-    const created = await EchoNative.startSession({
-      title: `实时录音 ${hh}:${mm}`,
-      sourceType: inputSource(),
-      micDevice: micDevice(),
-      micNoiseSuppression: micNoiseSuppression(),
-      codec: audioCodec(),
-      asrMode: asrMode(),
-      localModel: localModel(),
-      vadSilenceMs: vadSilenceMs(),
-      cloudProvider: cloudProvider(),
-      cloudEndpoint: optional ? iflytekEndpoint() : cloudEndpoint(),
-      cloudApiKey: optional ? iflytekApiKey() : cloudApiKey(),
-      cloudApiSecret: optional ? iflytekApiSecret() : undefined,
-      simulateInput,
-    });
-    sessions.update((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
-    activeSessionId.set(created.id);
-    playbackSessionId.set(created.id);
-    isPlaying.set(false);
-    currentMs.set(0);
-    segments.set([]);
-    waveformBars.set(new Array(136).fill(0.12));
+const enqueueRecording = commandQueue();
 
+function recordingCommand(message: string, run: () => Promise<void>) {
+  return enqueueRecording(run).catch((err) => showToast(message + "：" + (err as Error).message));
+}
+
+export function startRecording(simulateInput = false) {
+  return recordingCommand("无法开始录音", async () => {
+    if (recState() !== "idle") return;
+    if (asrMode() === "cloud" && !cloudProviderSupported()) {
+      showToast("此版本不支持所选的云端转写服务");
+      return;
+    }
+    playbackRequest++;
+    await Promise.all([stopAudioTest(), pendingPlayback, pendingConfigSave]);
+    const pending: (() => void)[] = [];
+    openingTranscripts = pending;
+    let created: SessionSummary;
+    try {
+      created = await EchoNative.startSession({
+        title: `实时录音 ${clockTime(new Date())}`,
+        sourceType: inputSource(),
+        micDevice: micDevice(),
+        micNoiseSuppression: micNoiseSuppression(),
+        codec: audioCodec(),
+        asrMode: asrMode(),
+        localModel: localModel(),
+        vadSilenceMs: vadSilenceMs(),
+        ...cloudConnection(),
+        simulateInput,
+      });
+    } finally {
+      openingTranscripts = null;
+    }
+    sessions.update((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
+    beginSelection();
+    resetSelection(created.id);
+    // A history filter can hide every new final segment. Keep the previous
+    // view intact until startSession succeeds, then invalidate any old read.
+    onlyBookmarked.set(false);
+    if (searchQuery() || matchedQuery()) {
+      matchedQuery.set("");
+      snippets.set(new Map());
+      updateSearchQuery("");
+    } else beginSearch();
+    resetTranscript();
     recElapsedSeconds.set(0);
     recSessionId.set(created.id);
     recState.set("recording");
-    interimText.set("");
-    interimUtteranceId.set("");
+    for (const deliver of pending) deliver();
     hudVisible.set(true);
     showToast("已开始录音");
-  } catch (err) {
-    showToast(`无法开始录音: ${(err as Error).message}`);
-  }
+  });
 }
 
-export async function stopRecording() {
-  const sid = recSessionId();
-  if (recState() === "idle" || !sid) return;
-  try {
-    const finalized = await EchoNative.stopSession(sid);
-    recState.set("idle");
-    recSessionId.set(null);
-    audioLevel.set(0);
-    interimText.set("");
-    interimUtteranceId.set("");
-
-    sessions.update((prev) => prev.map((s) => (s.id === finalized.id ? finalized : s)));
-    if (activeSessionId() === finalized.id) {
-      const [segs, bars] = await Promise.all([
-        EchoNative.getSessionSegments(finalized.id),
-        EchoNative.getWaveform(finalized.id, 136),
-      ]);
-      segments.set(segs);
-      waveformBars.set(bars);
+export function stopRecording() {
+  return recordingCommand("停止录音失败", async () => {
+    const sid = recSessionId();
+    if (!sid) return;
+    // Native stop takes ownership of the controller even if encoding fails.
+    // Leave the partial file for recovery but do not keep a phantom recording.
+    try {
+      const finalized = await EchoNative.stopSession(sid);
+      sessionRevision++;
+      updateSession(sid, () => finalized);
+    } finally {
+      recState.set("idle");
+      recSessionId.set(null);
+      resetTranscript();
+      audioLevel.set(0);
     }
-    await refreshStorageAndModels();
+    await Promise.all([activeSessionId() === sid && selectSession(sid), refreshStorageAndModels()]);
     showToast("已停止并保存");
-  } catch (err) {
-    showToast(`停止录音失败: ${(err as Error).message}`);
-  }
+  });
 }
 
-export async function togglePauseRecording() {
-  const sid = recSessionId();
-  if (!sid) return;
-  try {
+export async function finishRecordingAndSettings() {
+  await Promise.all([stopAudioTest(), stopRecording(), enqueueLogin(() => pendingConfigSave)]);
+}
+
+export function togglePauseRecording() {
+  return recordingCommand("操作失败", async () => {
+    const sid = recSessionId();
+    if (!sid) return;
     if (recState() === "recording") {
       await EchoNative.pauseSession(sid);
       recState.set("paused");
@@ -440,59 +494,39 @@ export async function togglePauseRecording() {
       recState.set("recording");
       showToast("继续录音");
     }
-  } catch (err) {
-    showToast(`操作失败: ${(err as Error).message}`);
-  }
+  });
 }
 
-export async function toggleSegmentBookmark(segId: number) {
-  try {
-    const next = await EchoNative.toggleBookmark(segId);
-    segments.update((list) =>
-      list.map((s) => (s.id === segId ? { ...s, isBookmarked: next } : s)),
-    );
-    const sid = activeSessionId();
-    if (sid) {
-      const refreshed = await EchoNative.listSessions(
-        searchQuery().trim() ? searchQuery().trim() : null,
-        200,
-        0,
-      );
-      sessions.set(refreshed);
-    }
-    showToast(next ? "已打书签" : "已取消书签");
-  } catch (err) {
-    showToast(`书签操作失败: ${(err as Error).message}`);
-  }
+// Keep SQLite commits and their UI acknowledgments in the same order.
+const enqueueEdit = commandQueue();
+function editSegment(run: () => Promise<[id: number, bookmark: boolean | null] | null>) {
+  return enqueueEdit(async () => {
+    const result = await run();
+    if (!result) return;
+    const [id, mark] = result;
+    if (mark === null) liveIds.delete(id);
+    segments.update((list) => edits.set(list, id, mark));
+    await Promise.all([loadSessions(), mark === null && refreshStorageAndModels()]);
+    showToast(mark === null ? "已删除录音片段" : mark ? "已打书签" : "已取消书签");
+  }).catch((err) => showToast("字幕操作失败：" + (err as Error).message));
 }
 
-export async function bookmarkLatest() {
-  const targetId = recState() !== "idle" ? recSessionId() : activeSessionId();
-  if (!targetId) {
+export function toggleSegmentBookmark(id: number) {
+  return editSegment(async () => [id, await EchoNative.toggleBookmark(id)]);
+}
+
+export function deleteSegmentById(id: number) {
+  return editSegment(async () => await EchoNative.deleteSegment(id) ? [id, null] : null);
+}
+
+export function bookmarkLatest() {
+  const target = recSessionId() ?? activeSessionId();
+  return editSegment(async () => {
+    const id = target && await EchoNative.bookmarkLatest(target);
+    if (id) return [id, true];
     showToast("暂无可标记字幕");
-    return;
-  }
-  try {
-    const markedId = await EchoNative.bookmarkLatest(targetId);
-    if (markedId === null) {
-      showToast("暂无可标记字幕");
-      return;
-    }
-    if (activeSessionId() === targetId) {
-      segments.update((list) =>
-        list.map((s) => (s.id === markedId ? { ...s, isBookmarked: true } : s)),
-      );
-    }
-    const refreshed = await EchoNative.listSessions(
-      searchQuery().trim() ? searchQuery().trim() : null,
-      200,
-      0,
-    );
-    sessions.set(refreshed);
-    showToast("已打书签");
-  } catch (err) {
-    showToast(`打书签失败: ${(err as Error).message}`);
-  }
+    return null;
+  });
 }
 
 export async function renameActiveSession(newTitle: string) {
@@ -501,94 +535,57 @@ export async function renameActiveSession(newTitle: string) {
   if (!sess || !trimmed || trimmed === sess.title) return;
   const ok = await EchoNative.renameSession(sess.id, trimmed);
   if (ok) {
-    sessions.update((list) =>
-      list.map((s) => (s.id === sess.id ? { ...s, title: trimmed } : s)),
-    );
+    sessionRevision++;
+    updateSession(sess.id, (s) => ({ ...s, title: trimmed }));
     showToast("已重命名会话");
-  }
-}
-
-export async function deleteSegmentById(segId: number) {
-  try {
-    const removed = segments().find((s) => s.id === segId);
-    const ok = await EchoNative.deleteSegment(segId);
-    if (!ok) return;
-
-    segments.update((list) => list.filter((s) => s.id !== segId));
-    if (removed) {
-      sessions.update((list) =>
-        list.map((s) =>
-          s.id === removed.sessionId
-            ? {
-                ...s,
-                segmentCount: Math.max(0, s.segmentCount - 1),
-                bookmarkCount: removed.isBookmarked
-                  ? Math.max(0, s.bookmarkCount - 1)
-                  : s.bookmarkCount,
-              }
-            : s,
-        ),
-      );
-    }
-    await refreshStorageAndModels();
-    showToast("已删除录音片段");
-  } catch (err) {
-    showToast(`删除片段失败: ${(err as Error).message}`);
   }
 }
 
 export async function deleteSessionById(sessionId: string) {
   try {
-    const ok = await EchoNative.deleteSession(sessionId);
-    if (!ok) return;
-    sessions.update((list) => list.filter((s) => s.id !== sessionId));
-    if (activeSessionId() === sessionId) {
-      const next = sessions()[0];
-      if (next) await selectSession(next.id);
-      else {
-        activeSessionId.set(null);
-        segments.set([]);
-        waveformBars.set(new Array(136).fill(0.12));
-      }
-    }
-    await refreshStorageAndModels();
+    if (!await EchoNative.deleteSession(sessionId)) return;
+    await Promise.all([loadSessions(), refreshStorageAndModels()]);
     showToast("已删除会话");
   } catch (err) {
     showToast(`删除会话失败: ${(err as Error).message}`);
   }
 }
 
-let seekSeq = 0;
-
 export async function seekAndPlay(ms: number) {
   const sess = activeSession();
   if (!sess) return;
-  const seq = ++seekSeq;
-  const clamped = Math.max(0, Math.min(Math.max(sess.durationMs, 1000), Math.round(ms)));
+  const request = ++playbackRequest;
+  const clamped = clamp(Math.round(ms), sess.durationMs);
   currentMs.set(clamped);
-  playbackSessionId.set(sess.id);
-  try {
-    await EchoNative.playSegment(sess.id, clamped, playbackRate());
-    if (seq === seekSeq) {
-      isPlaying.set(true);
+  // Serialize native commands too. Ignoring just the return value cannot undo
+  // a late native play request that replaced a more recent one.
+  pendingPlayback = pendingPlayback.then(async () => {
+    if (request !== playbackRequest) return;
+    isPlaying.set(clamped < sess.durationMs);
+    try {
+      await EchoNative.playSegment(sess.id, clamped, playbackRate(), request);
+    } catch (err) {
+      if (request === playbackRequest) {
+        isPlaying.set(false);
+        showToast(`播放失败: ${(err as Error).message}`);
+      }
     }
-  } catch (err) {
-    if (seq === seekSeq) {
-      isPlaying.set(false);
-      showToast(`播放失败: ${(err as Error).message}`);
-    }
-  }
+  });
+  await pendingPlayback;
+}
+
+function pausePlayback() {
+  playbackRequest++;
+  isPlaying.set(false);
+  pendingPlayback = pendingPlayback.then(() => EchoNative.pausePlayback()).catch(() => {});
+  return pendingPlayback;
 }
 
 export async function togglePlayPause() {
   const sess = activeSession();
   if (!sess) return;
-  if (isPlaying()) {
-    await EchoNative.pausePlayback();
-    isPlaying.set(false);
-    return;
-  }
-  const dur = Math.max(sess.durationMs, 1000);
+  if (isPlaying()) return pausePlayback();
+  const dur = sess.durationMs;
   const pos = currentMs() >= dur ? 0 : currentMs();
   await seekAndPlay(pos);
 }
@@ -596,12 +593,10 @@ export async function togglePlayPause() {
 export async function skipBy(deltaMs: number) {
   const sess = activeSession();
   if (!sess) return;
-  const dur = Math.max(sess.durationMs, 1000);
-  const next = Math.max(0, Math.min(dur, currentMs() + deltaMs));
+  const dur = sess.durationMs;
+  const next = clamp(currentMs() + deltaMs, dur);
   currentMs.set(next);
-  if (isPlaying() && playbackSessionId() === sess.id) {
-    await EchoNative.seekPlayback(next);
-  }
+  if (isPlaying() && activeSessionId() === sess.id) await seekAndPlay(next);
 }
 
 let lastNonZeroVolume = 1.0;
@@ -615,28 +610,14 @@ export async function cyclePlaybackRate() {
 }
 
 export async function setPlaybackVolume(volume: number) {
-  const clamped = Math.max(0, Math.min(1, volume));
+  const clamped = clamp(volume);
   playbackVolume.set(clamped);
-  if (clamped > 0.001) {
-    lastNonZeroVolume = clamped;
-    playbackMuted.set(false);
-  } else {
-    playbackMuted.set(true);
-  }
+  if (clamped > 0.001) lastNonZeroVolume = clamped;
   await EchoNative.setPlaybackVolume(clamped);
 }
 
-export async function togglePlaybackMute() {
-  if (playbackMuted() || playbackVolume() <= 0.001) {
-    const restore = lastNonZeroVolume > 0.001 ? lastNonZeroVolume : 0.8;
-    playbackMuted.set(false);
-    playbackVolume.set(restore);
-    await EchoNative.setPlaybackVolume(restore);
-  } else {
-    lastNonZeroVolume = playbackVolume();
-    playbackMuted.set(true);
-    await EchoNative.setPlaybackVolume(0);
-  }
+export function togglePlaybackMute() {
+  return setPlaybackVolume(playbackMuted() ? lastNonZeroVolume : 0);
 }
 
 export async function toggleTheme() {
@@ -654,8 +635,12 @@ export async function cycleHudSize() {
 }
 
 export function setHudBackgroundOpacity(opacity: number) {
-  if (opacity < 100) hudTranslucentOpacity.set(opacity);
-  hudSolid.set(opacity === 100);
+  const value = opacityPercent(opacity);
+  config.update((cfg) => ({
+    ...cfg,
+    hudSolid: value === 100,
+    hudTranslucentOpacity: value < 100 ? value : cfg.hudTranslucentOpacity,
+  }));
 }
 
 export async function toggleInputSource() {
@@ -664,7 +649,7 @@ export async function toggleInputSource() {
   showToast(next === "mixed" ? "音源：系统 + 麦克风" : "音源：麦克风");
 }
 
-export async function toggleAutoLaunch() {
+export const toggleAutoLaunch = () => enqueueLogin(async () => {
   const next = !autoLaunch();
   if (isDesktopAvailable) {
     try {
@@ -679,7 +664,7 @@ export async function toggleAutoLaunch() {
   }
   await persistConfig({ autoLaunch: next });
   showToast(next ? "已记录登录自启偏好" : "已关闭登录自启");
-}
+});
 
 export async function openExportModal(format?: ExportFormat) {
   const sess = activeSession();
@@ -693,8 +678,9 @@ export async function refreshExportPreview() {
   const sess = activeSession();
   if (!sess) return;
   try {
+    const latest = beginPreview();
     const preview = await EchoNative.previewExport(sess.id, exportFormat());
-    exportPreview.set(preview);
+    if (latest() && activeSessionId() === sess.id) exportPreview.set(preview);
   } catch (err) {
     showToast(`生成导出预览失败: ${(err as Error).message}`);
   }
@@ -742,61 +728,128 @@ export async function openDataFolder() {
   }
 }
 
-export async function startAudioTest(deviceOverride?: string) {
-  try {
-    audioTestError.set(null);
-    audioTestLevel.set(0);
-    audioTestPeak.set(0);
-    audioTestDb.set(-96);
-    audioTestHasSignal.set(false);
-    audioTestElapsedMs.set(0);
-    audioTestWarningBadge.set(null);
-    audioTestWarningMessage.set(null);
-    const target = deviceOverride ?? micDevice();
-    const info = await EchoNative.startAudioTest(target);
-    audioTestInfo.set(info);
-    audioTestWarningBadge.set(info.warningBadge ?? null);
-    audioTestWarningMessage.set(info.warningMessage ?? null);
-    audioTestActive.set(true);
-  } catch (err) {
-    const msg = (err as Error).message || String(err);
-    audioTestActive.set(false);
-    audioTestError.set(msg);
-    showToast(msg);
-  }
+const enqueueTest = commandQueue();
+const beginTest = latestRequest();
+let closingTest = Promise.resolve();
+
+export function startAudioTest(target = micDevice()) {
+  const current = beginTest();
+  audioTestError.set(null);
+  audioTestMeter.set(quiet);
+  audioTestInfo.set(null);
+  audioTestActive.set(true);
+  return enqueueTest(async () => {
+    if (!current()) return;
+    try {
+      const info = await EchoNative.startAudioTest(target);
+      if (!current()) return;
+      audioTestInfo.set(info);
+      audioTestMeter.set({ ...quiet, warningBadge: info.warningBadge, warningMessage: info.warningMessage });
+    } catch (err) {
+      if (!current()) return;
+      const msg = (err as Error).message || String(err);
+      audioTestActive.set(false);
+      audioTestError.set(msg);
+      showToast(msg);
+    }
+  });
 }
 
-export async function stopAudioTest() {
+export function stopAudioTest() {
+  if (!audioTestActive()) return closingTest;
+  // Invalidate a pending permission prompt, then release the input after it settles.
+  beginTest();
   audioTestActive.set(false);
-  audioTestLevel.set(0);
-  audioTestWarningBadge.set(null);
-  audioTestWarningMessage.set(null);
-  try {
-    await EchoNative.stopAudioTest();
-  } catch {}
+  audioTestInfo.set(null);
+  audioTestMeter.set(quiet);
+  closingTest = enqueueTest(() => EchoNative.stopAudioTest()).catch(err => showToast(String(err)));
+  return closingTest;
 }
 
 export async function testCloudAsr() {
+  const latest = beginCloudTest();
+  const { cloudProvider, cloudEndpoint, cloudApiKey, cloudApiSecret } = cloudConnection();
   cloudTestStatus.set("正在连接...");
-  try {
-    const optional = usesOptionalCloudProvider();
-    const res = await EchoNative.testCloudConnection(
-      cloudProvider(),
-      optional ? iflytekEndpoint() : cloudEndpoint(),
-      optional ? iflytekApiKey() : cloudApiKey(),
-      optional ? iflytekApiSecret() : undefined,
-    );
-    cloudTestStatus.set(res.message);
-    showToast(res.message);
-  } catch (err) {
-    const msg = `测试失败: ${(err as Error).message}`;
-    cloudTestStatus.set(msg);
-    showToast(msg);
+  const message = await EchoNative.testCloudConnection(cloudProvider, cloudEndpoint, cloudApiKey, cloudApiSecret)
+    .then((result) => result.message, (err) => "测试失败 " + (err as Error).message);
+  if (latest()) {
+    cloudTestStatus.set(message);
+    showToast(message);
   }
 }
 
 let initialized = false;
 const unsubs: (() => void)[] = [];
+
+async function registerListeners() {
+  async function on<T>(topic: string, listener: (event: T) => void) {
+    const off = await EchoNative.on(topic, (raw) => {
+      try {
+        const event = JSON.parse(raw);
+        // Native capture starts before startSession returns its session ID.
+        if (openingTranscripts && topic.startsWith("transcript_")) {
+          openingTranscripts.push(() => listener(event));
+        } else listener(event);
+      } catch (error) {
+        console.warn("Invalid Echo event", topic, error);
+      }
+    });
+    if (initialized) unsubs.push(off);
+    else off();
+  }
+  await Promise.all([
+    on<{ sessionId: string; level: number; elapsedMs: number }>("audio_level", (ev) => {
+      const sid = recSessionId();
+      if (!sid || sid !== ev.sessionId || recState() !== "recording") return;
+
+      audioLevel.set(ev.level);
+      const elapsedSeconds = nextSecond(recElapsedSeconds(), ev.elapsedMs);
+      if (elapsedSeconds === recElapsedSeconds()) return;
+      recElapsedSeconds.set(elapsedSeconds);
+      liveDuration = Math.max(liveDuration, ev.elapsedMs);
+      updateSession(sid, withProgress);
+    }),
+    on<{ utteranceId: string; sessionId: string; text: string; startMs: number }>("transcript_interim", (ev) => {
+      if (ev.sessionId === recSessionId() && !finalizedUtterances.has(ev.utteranceId)) {
+        interimUtteranceId = ev.utteranceId;
+        interimText.set(ev.text);
+        interimStartMs.set(ev.startMs);
+      }
+    }),
+    on<{ utteranceId: string; segment: SegmentDto }>("transcript_final", (ev) => {
+      if (ev.segment.sessionId !== recSessionId()) return;
+      // A final can overtake its interim on a different subscription.
+      finalizedUtterances.add(ev.utteranceId);
+      if (ev.utteranceId === interimUtteranceId) {
+        interimText.set("");
+        interimUtteranceId = "";
+      }
+      const seg = edits.apply(ev.segment);
+      if (!seg) return;
+      if (activeSessionId() === seg.sessionId) segments.update(list => appendFinal(list, seg, liveIds));
+      else liveIds.add(seg.id);
+      liveDuration = Math.max(liveDuration, seg.endMs);
+      updateSession(seg.sessionId, withProgress);
+    }),
+    on<{ sessionId: string; state: string; message?: string | null }>("session_state", (ev) => {
+      if ((ev.state === "error" || ev.state === "warning") && ev.message) {
+        showToast(ev.message);
+      }
+    }),
+    on<TestMeter>("audio_test_level", (ev) => {
+      if (!audioTestInfo()) return;
+      audioTestMeter.set(ev.hasSignal || audioTestMeter().hasSignal
+        ? { ...ev, hasSignal: true, warningBadge: null, warningMessage: null }
+        : ev);
+    }),
+    on<{ requestId: number; sessionId: string; currentMs: number; isPlaying: boolean }>("playback_progress", (ev) => {
+      if (ev.requestId !== playbackRequest) return;
+      if (!acceptsProgress(activeSessionId(), ev.sessionId, isScrubbing())) return;
+      currentMs.set(ev.currentMs);
+      isPlaying.set(ev.isPlaying);
+    }),
+  ]);
+}
 
 export async function initApp(): Promise<void> {
   if (initialized) return;
@@ -804,158 +857,41 @@ export async function initApp(): Promise<void> {
 
   try {
     const init = await EchoNative.init();
-    applyConfigToSignals(init.config);
+    config.set(normalizeConfig(init.config));
+    setColorScheme(theme());
     devices.set(init.devices);
     systemAudioStatus.set(init.systemAudioStatus);
     optionalCloudProvider.set(init.optionalCloudProvider ?? null);
     storageStats.set(init.storage);
-    localModels.set(await EchoNative.listLocalModels());
-
     if (isDesktopAvailable) {
-      Application.launchAtLogin()
-        .then((v) => {
-          if (v !== autoLaunch()) autoLaunch.set(v);
-        })
-        .catch(() => {});
+      void enqueueLogin(async () => {
+        const actual = await Application.launchAtLogin();
+        if (actual !== autoLaunch()) config.update((cfg) => ({ ...cfg, autoLaunch: actual }));
+      }).catch(() => {});
     }
 
-    unsubs.push(
-      await EchoNative.on("audio_level", (raw) => {
-        try {
-          const ev = JSON.parse(raw) as { level: number; elapsedMs: number };
-          const sid = recSessionId();
-          if (!sid || recState() !== "recording") return;
-
-          audioLevel.set(ev.level);
-          const elapsedSeconds = Math.floor(ev.elapsedMs / 1000);
-          if (elapsedSeconds > recElapsedSeconds()) recElapsedSeconds.set(elapsedSeconds);
-          sessions.update((list) =>
-            list.map((s) =>
-              s.id === sid && ev.elapsedMs > s.durationMs
-                ? { ...s, durationMs: ev.elapsedMs }
-                : s,
-            ),
-          );
-        } catch {}
-      }),
-      await EchoNative.on("transcript_interim", (raw) => {
-        try {
-          const ev = JSON.parse(raw) as {
-            utteranceId: string;
-            sessionId: string;
-            text: string;
-            startMs: number;
-            endMs: number;
-          };
-          if (ev.sessionId === recSessionId()) {
-            interimUtteranceId.set(ev.utteranceId);
-            interimText.set(ev.text);
-            interimStartMs.set(ev.startMs);
-          }
-        } catch {}
-      }),
-      await EchoNative.on("transcript_final", (raw) => {
-        try {
-          const ev = JSON.parse(raw) as {
-            utteranceId: string;
-            segment: SegmentDto;
-          };
-          const seg = ev.segment;
-          if (ev.utteranceId === interimUtteranceId()) {
-            interimText.set("");
-            interimUtteranceId.set("");
-          }
-          if (activeSessionId() === seg.sessionId) {
-            segments.update((list) => [...list, seg]);
-          }
-          sessions.update((list) =>
-            list.map((s) =>
-              s.id === seg.sessionId
-                ? {
-                    ...s,
-                    segmentCount: s.segmentCount + 1,
-                    durationMs: Math.max(s.durationMs, seg.endMs),
-                  }
-                : s,
-            ),
-          );
-        } catch {}
-      }),
-      await EchoNative.on("session_state", (raw) => {
-        try {
-          const ev = JSON.parse(raw) as {
-            sessionId: string;
-            state: string;
-            message?: string | null;
-          };
-          if ((ev.state === "error" || ev.state === "warning") && ev.message) {
-            showToast(ev.message);
-          }
-        } catch {}
-      }),
-      await EchoNative.on("audio_test_level", (raw) => {
-        try {
-          const ev = JSON.parse(raw) as {
-            level: number;
-            peak: number;
-            db: number;
-            hasSignal: boolean;
-            elapsedMs: number;
-            warningBadge?: string | null;
-            warningMessage?: string | null;
-          };
-          audioTestLevel.set(ev.level);
-          audioTestPeak.set(ev.peak);
-          audioTestDb.set(ev.db);
-          if (ev.hasSignal) {
-            audioTestHasSignal.set(true);
-            audioTestWarningBadge.set(null);
-            audioTestWarningMessage.set(null);
-          } else if (!audioTestHasSignal()) {
-            audioTestWarningBadge.set(ev.warningBadge ?? null);
-            audioTestWarningMessage.set(ev.warningMessage ?? null);
-          }
-          audioTestElapsedMs.set(ev.elapsedMs);
-        } catch {}
-      }),
-      await EchoNative.on("playback_progress", (raw) => {
-        try {
-          if (isScrubbing()) return;
-          const ev = JSON.parse(raw) as {
-            sessionId: string;
-            currentMs: number;
-            durationMs: number;
-            isPlaying: boolean;
-          };
-          if (activeSessionId() === ev.sessionId) {
-            currentMs.set(ev.currentMs);
-          }
-          isPlaying.set(ev.isPlaying);
-        } catch {}
-      }),
-    );
-
-    await loadSessions("");
+    await Promise.all([
+      registerListeners(), loadSessions(""),
+      EchoNative.listLocalModels().then((models) => localModels.set(models)),
+    ]);
     if (init.recoveredSessions.length > 0) {
       showToast(`已恢复 ${init.recoveredSessions.length} 个未封口录音会话`);
     }
   } catch (err) {
     console.error("Echo init error:", err);
     showToast(`无法初始化 Echo：${(err as Error).message}`);
-  } finally {
-    appReady.set(true);
   }
 }
 
 export function disposeAppListeners() {
-  if (audioTestActive()) {
-    void stopAudioTest();
-  }
+  beginSearch();
+  beginSelection();
+  playbackRequest++;
   while (unsubs.length > 0) {
     const fn = unsubs.pop();
     try {
       fn?.();
-    } catch {}
+    } catch { /* Keep detaching the other listeners if one unsubscribe fails. */ }
   }
   initialized = false;
 }

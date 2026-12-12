@@ -6,28 +6,15 @@ export function Toast() {
     <If when={Boolean(toastMessage())}>
       {() => (
         <View
-          style={{
-            pointerEvents: "none",
-            position: "absolute",
-            top: 48,
-            left: 0,
-            right: 0,
-            alignItems: "center",
-            zIndex: 80,
-          }}
+          class="absolute top-12 left-0 right-0 items-center"
+          style={{ pointerEvents: "none", zIndex: 80 }}
         >
           <View
             testID="toast-pill"
-            style={{
-              backgroundColor: colors().surfaceElevated,
-              borderWidth: 1,
-              borderColor: colors().borderStrong,
-              paddingHorizontal: 12,
-              paddingVertical: 6,
-              borderRadius: 6,
-            }}
+            class="bg-popover border px-3 py-1.5 rounded-[6px]"
+            style={{ borderColor: colors().borderStrong }}
           >
-            <Text style={{ fontSize: 12, color: colors().fg }}>{toastMessage() ?? ""}</Text>
+            <Text class="text-[12px] text-foreground">{toastMessage() ?? ""}</Text>
           </View>
         </View>
       )}

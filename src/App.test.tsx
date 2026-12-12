@@ -1,4 +1,4 @@
-import { EchoNative } from "echo-native";
+import { EchoNative, type StartSessionRequest } from "echo-native";
 import { describe, expect, open, test } from "nsh/test";
 import {
   quantizeVolume,
@@ -18,15 +18,50 @@ async function waitForSegments(sessionId: string, minCount: number, timeoutMs = 
 }
 
 describe("Echo desktop application", () => {
-  test("fills the main window at its default size", async () => {
-    const app = await open("./App.tsx", { platform: "linux" });
-    await app.waitFor("id:history-window-root");
-
-    const contentSize = app.window("main").state()!.contentBounds.size;
-    const layout = app.layout("id:history-window-root")!;
-    expect(Math.abs(layout.width - contentSize.width)).toBeLessThanOrEqual(1);
-    expect(Math.abs(layout.height - contentSize.height)).toBeLessThanOrEqual(1);
-  });
+  for (const [platform, width, height] of [
+    ["linux", undefined, undefined], ["linux", 780, 520], ["windows", 900, 640], ["macos", 1380, 865],
+  ] as const) {
+    test(`fills the main and HUD content bounds on ${platform} at ${width ? width + "x" + height : "default size"}`, async () => {
+      const app = await open("./App.tsx", { platform, width, height });
+      await app.waitFor("id:history-window-root");
+      expect(app.texts().includes(platform === "macos" ? "⌘K" : "Ctrl+K")).toBe(true);
+      await app.press("id:top-hud-toggle-btn");
+      await app.waitFor("id:caption-hud");
+      // Exercise both directions of the GTK content-size transition, including odd widths.
+      const widths = new Set<number>();
+      for (let n = 0; n <= 8; n++) {
+        if (n) await app.setViewport(780 + (n * 193) % 661, 540 + (n * 113) % 381);
+        widths.add(app.window("main").state()!.contentBounds.size.width);
+        for (const [window, root] of [["main", "history-window-root"], ["caption-hud", "caption-hud"]]) {
+          const size = app.window(window).state()!.contentBounds.size;
+          const layout = app.layout("id:" + root)!;
+          expect(Math.abs(layout.width - size.width)).toBeLessThanOrEqual(1);
+          expect(Math.abs(layout.height - size.height)).toBeLessThanOrEqual(1);
+        }
+        for (const edge of ["right", "bottom", "corner"]) {
+          const grip = app.layout("id:hud-resize-" + edge)!;
+          expect(grip.width).toBeGreaterThan(0);
+          expect(grip.height).toBeGreaterThan(0);
+          expect(grip.clipped || grip.hidden).toBe(false);
+        }
+      }
+      expect(widths.size).toBeGreaterThan(1);
+      await app.press("id:hud-hide-btn");
+      await app.press("id:source-toggle-btn");
+      await app.waitUntil(() => app.texts().includes("麦 + 系统"));
+      expect((await EchoNative.getConfig()).inputSource).toBe("mixed");
+      await app.press("id:source-toggle-btn");
+      await app.waitUntil(() => app.texts().includes("麦"));
+      expect((await EchoNative.getConfig()).inputSource).toBe("mic");
+      await app.press("id:open-settings-btn");
+      await app.press("id:settings-tab-storage");
+      await app.waitFor("id:rebuild-fts-btn");
+      const keys = app.texts();
+      for (const modifier of platform === "macos" ? ["⌘", "⇧"] : ["Ctrl", "Shift"]) {
+        expect(keys.includes(modifier)).toBe(true);
+      }
+    });
+  }
 
   test("shows clean empty workspace without demo audio buttons and navigates settings", async () => {
     const app = await open("./App.tsx", {
@@ -44,18 +79,20 @@ describe("Echo desktop application", () => {
     await app.press("id:open-settings-btn");
     await app.waitFor("id:settings-view");
 
-    await app.press("id:theme-light-btn");
-    await app.press("id:theme-dark-btn");
+    for (const appearance of ["light", "dark"]) {
+      await app.press("id:theme-" + appearance + "-btn");
+      expect((await EchoNative.getConfig()).theme).toBe(appearance);
+    }
 
     await app.press("id:settings-tab-audio");
     await app.waitUntil(() => app.texts().some((t) => t.includes("音频配置")));
     await app.waitFor("id:audio-test-card");
     await app.waitFor("id:audio-test-btn");
     expect((await EchoNative.getConfig()).echoCancellation ?? null).toBeNull();
-    await app.press("id:echo-cancellation-off");
-    expect((await EchoNative.getConfig()).echoCancellation).toBe(false);
-    await app.press("id:echo-cancellation-auto");
-    expect((await EchoNative.getConfig()).echoCancellation ?? null).toBeNull();
+    for (const [mode, enabled] of [["off", false], ["on", true], ["auto", null]] as const) {
+      await app.press("id:echo-cancellation-" + mode);
+      expect((await EchoNative.getConfig()).echoCancellation ?? null).toBe(enabled);
+    }
     await app.press("id:mic-noise-on");
     expect((await EchoNative.getConfig()).micNoiseSuppression).toBe(true);
     await app.press("id:mic-noise-off");
@@ -63,6 +100,12 @@ describe("Echo desktop application", () => {
 
     await app.press("id:settings-tab-asr");
     await app.waitUntil(() => app.texts().some((t) => t.includes("语音转写设置")));
+
+    await app.drag("label:VAD 断句静默阈值", { x: 48 });
+    const vad = (await EchoNative.getConfig()).vadSilenceMs;
+    expect(vad).toBeGreaterThan(1000);
+    expect(vad % 100).toBe(0);
+    await app.waitUntil(() => app.texts().some((t) => t.includes(String(vad) + " ms")));
 
     await app.press("id:settings-tab-storage");
     await app.waitUntil(() => app.texts().some((t) => t.includes("存储与快捷键")));
@@ -72,38 +115,151 @@ describe("Echo desktop application", () => {
     await app.waitUntil(() => !app.shows("id:settings-view"));
   });
 
-  test("searches recorded sessions, toggles playback mute, deletes segments, and exports", async () => {
-    await EchoNative.init();
-    const config = await EchoNative.getConfig();
-    const created = await EchoNative.startSession({
-      title: "集成测试会话",
-      sourceType: "mic",
-      codec: "FLAC 16kHz",
-      asrMode: "local",
-      localModel: "sensevoice",
-      simulateInput: true,
+  test("switching providers keeps rapidly entered credentials in their own fields", async () => {
+    const app = await open("./App.tsx", { platform: "macos", width: 1220, height: 950 });
+    await app.waitFor("id:open-settings-btn");
+    const { config, optionalCloudProvider } = await EchoNative.init();
+    try {
+      await app.press("id:open-settings-btn");
+      await app.press("id:settings-tab-asr");
+      await app.press("id:asr-cloud");
+      await app.press("id:cloud-provider-0");
+      await app.clear("id:cloudEndpoint");
+      await app.type("id:cloudApiKey", "test-builtin");
+      await app.press("id:cloud-provider-1");
+      expect((await EchoNative.getConfig()).cloudEndpoint).toBe("");
+      expect((await EchoNative.getConfig()).cloudApiKey).toBe("test-builtin");
+      expect(app.shows("id:cloudApiSecret")).toBe(false);
+      if (optionalCloudProvider) {
+        await app.press("id:cloud-provider-2");
+        await app.waitFor("id:cloudApiSecret");
+        await app.type("id:cloudApiKey", "test-optional");
+        await app.type("id:cloudApiSecret", "test-secret");
+        for (const i of [0, 2, 1, 2, 0]) {
+          await app.press("id:cloud-provider-" + i);
+          const saved = await EchoNative.getConfig();
+          expect(saved.cloudApiKey).toBe("test-builtin");
+          expect(saved.iflytekApiKey).toBe("test-optional");
+          expect(saved.iflytekApiSecret).toBe("test-secret");
+          expect(app.shows("id:cloudApiSecret")).toBe(i === 2);
+        }
+      }
+      await app.press("id:asr-local");
+    } finally {
+      await EchoNative.saveConfig(config);
+    }
+  }, 25_000);
+
+  test("switching panes and closing settings release the test input", async () => {
+    const calls: string[] = [];
+    const app = await open("./App.tsx", {
+      platform: "macos", width: 1120, height: 740,
+      modules: { "echo-native": {
+        "EchoNative.startAudioTest": async () => {
+          calls.push("start");
+          return { deviceName: "Test input", sampleRate: 48000, channels: 1, permission: "authorized" };
+        },
+        "EchoNative.stopAudioTest": () => { calls.push("stop"); },
+      } },
     });
+    await app.waitFor("id:open-settings-btn");
+    await app.press("id:open-settings-btn");
+    await app.press("id:settings-tab-audio");
+    await app.press("id:audio-test-btn");
+    await app.waitUntil(() => calls.length === 1);
+    await app.press("id:settings-tab-general");
+    await app.press("id:settings-tab-audio");
+    expect(app.texts().includes("开始测试")).toBe(true);
+    await app.press("id:audio-test-btn");
+    await app.waitUntil(() => app.texts().some(t => t.includes("Test input")));
+    await app.press("id:open-settings-btn");
+    await app.waitFor("id:empty-record-btn");
+    await app.press("id:open-settings-btn");
+    await app.press("id:audio-test-btn");
+    await app.waitUntil(() => app.texts().some(t => t.includes("Test input")));
+    await app.window("main").pressClose();
+    await app.waitUntil(() => app.window("main").state() === null);
+    expect(calls).toEqual(["start", "stop", "start", "stop", "start", "stop"]);
+  });
+
+  test("searches recorded sessions, toggles playback mute, deletes segments, and exports", async () => {
+    const plays: { session: string; at: number; requestId: number }[] = [];
+    const app = await open("./App.tsx", {
+      platform: "macos", width: 1120, height: 740,
+      modules: { "echo-native": {
+        "EchoNative.startSession": (req: StartSessionRequest) =>
+          EchoNative.startSession({ ...req, simulateInput: true }),
+        "EchoNative.playSegment": (session: string, at: number, rate: number, requestId: number) => {
+          plays.push({ session, at, requestId });
+          return EchoNative.playSegment(session, at, rate, requestId);
+        },
+      } },
+    });
+    await app.waitFor("id:empty-record-btn");
+    const config = await EchoNative.getConfig();
+    await app.type("id:search-input", "unrelated archive filter");
+    await app.waitUntil(() => app.texts().includes("命中 0 个会话"));
+    await app.press("id:empty-record-btn");
+    await app.waitFor("id:hud-stop-btn");
+    expect(app.shows("id:search-clear-btn")).toBe(false);
+    await app.waitFor("id:live-interim-row");
+    await app.press("id:hud-pause-btn");
+    await app.waitUntil(() => app.texts().includes("已暂停"));
+    const [created] = await EchoNative.listSessions(null, 1, 0);
+    expect(created.status).toBe("paused");
+    expect(app.shows("id:session-delete-" + created.id)).toBe(false);
+    await expect(EchoNative.deleteSession(created.id)).rejects.toThrow();
+    await app.press("id:hud-pause-btn");
+    await app.waitUntil(() => app.texts().includes("监听中"));
     const engine = await EchoNative.getRecordingAsrEngine(created.id);
     expect(engine).toBeTruthy();
     await EchoNative.saveConfig({ ...config, micNoiseSuppression: true });
     const enabled = await waitForSegments(created.id, 1);
     expect(enabled.length).toBeGreaterThanOrEqual(1);
+    await app.waitFor("id:segment-row-" + enabled[0].id);
     await EchoNative.saveConfig({ ...config, micNoiseSuppression: false });
     expect(await EchoNative.getRecordingAsrEngine(created.id)).toBe(engine);
     const disabled = await waitForSegments(created.id, enabled.length + 1);
     expect(disabled.length).toBeGreaterThan(enabled.length);
-    await EchoNative.stopSession(created.id);
+    await app.press("id:hud-stop-btn");
+    await app.waitFor("id:session-delete-" + created.id);
+    await app.press("id:hud-hide-btn");
     const finalSegs = await EchoNative.getSessionSegments(created.id);
-
-    const app = await open("./App.tsx", {
-      platform: "macos",
-      width: 1120,
-      height: 740,
-    });
 
     await app.waitFor("id:history-window-root");
     await app.waitFor("id:playback-clock");
     await app.waitUntil(() => !app.texts().includes("0 个会话"));
+
+    // Count real pointer dispatches at the native boundary, without playing sound.
+    const wave = "id:waveform-timeline";
+    const [finished] = await EchoNative.listSessions(null, 1, 0);
+    const width = app.layout(wave)!.width;
+    const progress = new Map<number, number>();
+    const off = await EchoNative.on("playback_progress", (raw) => {
+      const ev = JSON.parse(raw);
+      if (ev.sessionId === created.id && !progress.has(ev.requestId)) progress.set(ev.requestId, ev.currentMs);
+    });
+    await EchoNative.setPlaybackVolume(0);
+    try {
+      for (const x of [0, -50, 94, -14]) {
+        const before = plays.length;
+        await app.dragAndHold(wave, { x });
+        expect(plays.length).toBe(before);
+        await app.drop();
+        expect(plays.length).toBe(before + 1);
+        const { session, at, requestId } = plays[before];
+        expect(session).toBe(created.id);
+        expect(requestId).toBeGreaterThan(plays[before - 1]?.requestId ?? 0);
+        await app.waitUntil(() => progress.get(requestId) === at);
+        expect(at).toBeGreaterThan(0);
+        expect(at).toBeLessThan(finished.durationMs);
+        expect(Math.abs(at / finished.durationMs - (0.5 + x / width))).toBeLessThan(0.01);
+      }
+    } finally {
+      off();
+      await EchoNative.pausePlayback();
+      await EchoNative.setPlaybackVolume(1);
+    }
 
     // Search via FTS / substring and clear
     await app.type("id:search-input", "cpal");
@@ -123,10 +279,26 @@ describe("Echo desktop application", () => {
     await app.press("id:playback-mute-btn");
     await app.waitUntil(() => app.texts().includes("100%"));
 
+    for (const x of [-30, -16, 18]) {
+      await app.drag("label:播放音量", { x });
+      const label = app.texts().find((t) => /^\d+%$/.test(t))!;
+      const value = Number(label.slice(0, -1));
+      expect(value).toBeGreaterThan(0);
+      expect(value).toBeLessThan(100);
+      expect(value % 5).toBe(0);
+      await app.press("id:playback-mute-btn");
+      await app.waitUntil(() => app.texts().includes("0%"));
+      await app.press("id:playback-mute-btn");
+      await app.waitUntil(() => app.texts().includes(label));
+    }
+
     // Delete an individual segment and verify count drops by 1
     const beforeCount = finalSegs.length;
     await app.waitUntil(() => app.texts().includes(`${beforeCount} 句`));
-    await app.press("label:删除录音片段 >> nth=0");
+    const target = finalSegs.find((s) => s.text.includes("cpal"))!;
+    await app.press("id:segment-delete-" + target.id);
+    await app.waitUntil(() => !app.shows("id:segment-row-" + target.id));
+    expect((await EchoNative.searchSegments("cpal", created.id)).length).toBe(0);
     await app.waitUntil(() => app.texts().includes(`${beforeCount - 1} 句`));
 
     // Export modal MD / SRT / TXT + clipboard copy
@@ -145,7 +317,10 @@ describe("Echo desktop application", () => {
 
     await app.press("id:close-export-btn");
     await app.waitUntil(() => !app.shows("id:export-modal"));
-  });
+    await app.press("id:session-delete-" + created.id);
+    await app.waitFor("id:empty-workspace");
+    expect((await EchoNative.getSessionSegments(created.id)).length).toBe(0);
+  }, 30000);
 
   test("manages floating caption HUD controls and keeps running in tray on main window close", async () => {
     const app = await open("./App.tsx", {
@@ -164,16 +339,26 @@ describe("Echo desktop application", () => {
     await app.press("id:hud-opacity-btn");
     await app.waitFor("id:hud-opacity-slider");
     await app.waitUntil(() => app.texts().includes("55%"));
+    const beforeDrag = await EchoNative.getConfig();
     const initialBackground = app.viewStyle("id:caption-hud")?.backgroundColor;
     await app.dragAndHold("label:背景不透明度", { x: -36 });
     const shownOpacity = app.texts().filter((text) => /^\d+%$/.test(text)).at(-1);
     expect(Number(shownOpacity?.slice(0, -1))).toBeLessThan(55);
     expect(app.viewStyle("id:caption-hud")?.backgroundColor).not.toEqual(initialBackground);
+    // A drag is only a preview until the pointer is released.
+    expect((await EchoNative.getConfig()).hudTranslucentOpacity).toBe(beforeDrag.hudTranslucentOpacity);
     await app.drop();
     expect(await EchoNative.getConfig()).toMatchObject({
       hudSolid: false,
       hudTranslucentOpacity: Number(shownOpacity?.slice(0, -1)),
     });
+    for (const [x, solid] of [[200, true], [-200, false], [200, true], [-100, false]] as const) {
+      await app.drag("label:背景不透明度", { x });
+      const saved = await EchoNative.getConfig();
+      expect(saved.hudSolid).toBe(solid);
+      const value = solid ? 100 : saved.hudTranslucentOpacity;
+      expect(app.texts().includes(value + "%")).toBe(true);
+    }
     await app.press("id:hud-opacity-btn");
     await app.waitUntil(() => !app.shows("id:hud-opacity-slider"));
     await app.press("id:hud-hide-btn");

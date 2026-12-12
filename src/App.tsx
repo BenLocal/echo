@@ -1,70 +1,44 @@
 import { Image, computed, effect, keymap, mount, platform, signal, untracked } from "nsh";
 import { Application, GlobalShortcut, Menu, Tray, Window } from "nsh/desktop";
+import { shortcuts } from "./shortcuts";
 import traySvg from "../assets/tray.svg";
 import {
   ALL_TRAY_METER_ICONS,
   buildTrayTitle,
-  quantizeVolumeWithHysteresis,
-  smoothVolume,
+  createTrayMeter,
   trayIconForBucket,
   type TrayIconMode,
 } from "./components/trayMeter";
-import {
-  activeSession,
-  audioLevel,
-  audioTestActive,
-  audioTestLevel,
-  bookmarkLatest,
-  disposeAppListeners,
-  exportOpen,
-  hudVisible,
-  initApp,
-  keepInBackground,
-  mainWindowOpen,
-  recElapsedText,
-  recState,
-  searchQuery,
-  settingsOpen,
-  showToast,
-  startRecording,
-  stopRecording,
-  theme,
-  togglePauseRecording,
-  togglePlayPause,
-  toggleTheme,
-  openExportModal,
-} from "./store/app";
+import * as app from "./store/app";
 import { CaptionHudWindow } from "./windows/CaptionHud";
 import { HistoryWindow, focusSearchInput } from "./windows/HistoryWindow";
 
 function MainWindowBody() {
-  keymap.bind("mod+k", () => {
-    focusSearchInput();
-  });
+  keymap.bind(shortcuts.search.key, focusSearchInput);
 
-  keymap.bind("mod+,", () => {
-    settingsOpen.set(!settingsOpen());
+  keymap.bind(shortcuts.settings.key, () => {
+    app.settingsOpen.set(!app.settingsOpen());
   });
 
   keymap.bind("mod+1", () => {
-    settingsOpen.set(false);
+    app.settingsOpen.set(false);
   });
 
   keymap.bind(
-    "space",
+    shortcuts.play.key,
     () => {
-      void togglePlayPause();
+      void app.togglePlayPause();
     },
     { when: "notEditing", overFocused: "pointer" }
   );
 
   keymap.bind("escape", () => {
-    if (exportOpen()) {
-      exportOpen.set(false);
-    } else if (settingsOpen()) {
-      settingsOpen.set(false);
-    } else if (searchQuery()) {
-      searchQuery.set("");
+    if (app.exportOpen()) {
+      app.exportOpen.set(false);
+    } else if (app.settingsOpen()) {
+      app.settingsOpen.set(false);
+    } else if (app.searchQuery()) {
+      app.updateSearchQuery("");
     }
   });
 
@@ -72,18 +46,15 @@ function MainWindowBody() {
 }
 
 export default function App() {
-  void initApp();
+  void app.initApp();
   Application.setQuitMode("explicit");
 
   const offReopen = Application.on("reopen", () => {
-    mainWindowOpen.set(true);
+    app.mainWindowOpen.set(true);
   });
 
-  let smoothedLevel = 0;
-  let lastBucketAt = 0;
-  let pendingBucket: number | null = null;
-  let bucketTimer: ReturnType<typeof setTimeout> | undefined;
-  const MIN_TRAY_ICON_INTERVAL_MS = 160;
+  const trayVolumeBucket = signal(0);
+  const meter = createTrayMeter((bucket) => trayVolumeBucket.set(bucket));
 
   if (typeof Image?.prefetch === "function") {
     for (const uri of ALL_TRAY_METER_ICONS) {
@@ -92,99 +63,62 @@ export default function App() {
   }
 
   const offQuit = Application.on("quit", async () => {
-    clearTimeout(bucketTimer);
-    bucketTimer = undefined;
-    if (recState() !== "idle") {
-      await stopRecording();
-    }
-    disposeAppListeners();
+    meter(null);
+    await app.finishRecordingAndSettings();
+    app.disposeAppListeners();
     GlobalShortcut.unregisterAll();
     offReopen();
     offQuit();
   });
 
-  void GlobalShortcut.register("mod+shift+r", () => {
-    if (recState() === "idle") {
-      void startRecording(false);
-    } else {
-      void stopRecording();
-    }
+  const record = () => void (app.recState() === "idle" ? app.startRecording() : app.stopRecording());
+  const pause = () => void app.togglePauseRecording();
+  const bookmark = () => void app.bookmarkLatest();
+  const settingsItem = {
+    label: "设置...",
+    shortcut: shortcuts.settings.key,
+    onSelect: () => {
+      app.mainWindowOpen.set(true);
+      app.settingsOpen.set(true);
+    },
+  };
+  const recordItem = (active: boolean) => ({
+    label: active ? "停止录音" : "开始录音", shortcut: shortcuts.record.key, onSelect: record,
   });
-
-  void GlobalShortcut.register("mod+shift+p", () => {
-    if (recState() !== "idle") {
-      void togglePauseRecording();
-    }
+  const pauseItem = (paused: boolean) => ({
+    label: paused ? "继续录音" : "暂停录音", shortcut: shortcuts.pause.key, onSelect: pause,
   });
+  const bookmarkItem = { label: "给当前句打书签", shortcut: shortcuts.bookmark.key, onSelect: bookmark };
 
-  void GlobalShortcut.register("mod+shift+b", () => {
-    void bookmarkLatest();
-  });
-
-  const trayVolumeBucket = signal(0);
+  void GlobalShortcut.register(shortcuts.record.key, record);
+  void GlobalShortcut.register(shortcuts.pause.key, pause);
+  void GlobalShortcut.register(shortcuts.bookmark.key, bookmark);
 
   effect(() => {
-    const isRecording = recState() === "recording";
-    const testing = audioTestActive();
-    const active = isRecording || testing;
-    const rawLevel = isRecording ? audioLevel() : testing ? audioTestLevel() : 0;
-
-    if (!active) {
-      clearTimeout(bucketTimer);
-      bucketTimer = undefined;
-      pendingBucket = null;
-      smoothedLevel = 0;
-      if (trayVolumeBucket() !== 0) {
-        trayVolumeBucket.set(0);
-      }
-      return;
+    if (app.audioTestActive() && (!app.mainWindowOpen() || !app.settingsOpen() || app.settingsTab() !== "audio")) {
+      void app.stopAudioTest();
     }
+  });
 
-    smoothedLevel = smoothVolume(smoothedLevel, rawLevel);
-    const nextBucket = quantizeVolumeWithHysteresis(smoothedLevel, trayVolumeBucket());
-    if (nextBucket === trayVolumeBucket() && pendingBucket === null) {
-      return;
-    }
-
-    const now = Date.now();
-    const waitMs = MIN_TRAY_ICON_INTERVAL_MS - (now - lastBucketAt);
-    if (waitMs <= 0) {
-      clearTimeout(bucketTimer);
-      bucketTimer = undefined;
-      pendingBucket = null;
-      lastBucketAt = now;
-      trayVolumeBucket.set(nextBucket);
-    } else {
-      pendingBucket = nextBucket;
-      if (!bucketTimer) {
-        bucketTimer = setTimeout(() => {
-          bucketTimer = undefined;
-          const b = pendingBucket;
-          pendingBucket = null;
-          if (b !== null) {
-            lastBucketAt = Date.now();
-            trayVolumeBucket.set(b);
-          }
-        }, waitMs);
-      }
-    }
+  effect(() => {
+    meter(app.recState() === "recording" ? app.audioLevel() : app.audioTestActive() ? app.audioTestMeter().level : null);
   });
 
   let lastTrayKey = "";
 
   effect(() => {
-    const state = recState();
+    const state = app.recState();
     const isActive = state !== "idle";
-    const elapsed = isActive ? recElapsedText() : "";
+    const elapsed = isActive ? app.recElapsedText() : "";
     // AppKit reapplies the title on each Tray.set. Sample the meter with the clock
     // while the title is visible so audio-level changes don't redraw it.
     const bucket = platform.os === "macos" && isActive
       ? untracked(trayVolumeBucket)
       : trayVolumeBucket();
-    const testing = audioTestActive();
-    const hud = hudVisible();
-    const winOpen = mainWindowOpen();
-    const curTheme = theme();
+    const testing = app.audioTestActive();
+    const hud = app.hudVisible();
+    const winOpen = app.mainWindowOpen();
+    const curTheme = app.theme();
     const trayMode: TrayIconMode =
       state === "recording" ? "recording" : testing ? "testing" : "idle";
     const trayKey = `${state}|${elapsed}|${bucket}|${testing}|${hud}|${winOpen}|${curTheme}`;
@@ -217,54 +151,29 @@ export default function App() {
         elapsedText: elapsed,
       }),
       onClick: () => {
-        mainWindowOpen.set(true);
+        app.mainWindowOpen.set(true);
       },
       menu: [
         { label: `状态：${statusLabel}`, disabled: true },
         { type: "separator" },
-        {
-          label: isActive ? "停止录音" : "开始录音",
-          shortcut: "mod+shift+r",
-          onSelect: () => {
-            if (isActive) {
-              void stopRecording();
-            } else {
-              void startRecording(false);
-            }
-          },
-        },
-        isActive && {
-          label: state === "paused" ? "继续录音" : "暂停录音",
-          shortcut: "mod+shift+p",
-          onSelect: () => void togglePauseRecording(),
-        },
-        isActive && {
-          label: "给当前句打书签",
-          shortcut: "mod+shift+b",
-          onSelect: () => void bookmarkLatest(),
-        },
+        recordItem(isActive),
+        isActive && pauseItem(state === "paused"),
+        isActive && bookmarkItem,
         { type: "separator" },
         {
           label: hud ? "隐藏悬浮字幕" : "显示悬浮字幕",
           checked: hud,
-          onSelect: () => hudVisible.set(!hud),
+          onSelect: () => app.hudVisible.set(!hud),
         },
         {
           label: winOpen ? "隐藏主窗口" : "显示主窗口",
-          onSelect: () => mainWindowOpen.set(!winOpen),
+          onSelect: () => app.mainWindowOpen.set(!winOpen),
         },
         {
           label: curTheme === "dark" ? "切换到浅色主题" : "切换到暗黑主题",
-          onSelect: () => toggleTheme(),
+          onSelect: () => app.toggleTheme(),
         },
-        {
-          label: "设置...",
-          shortcut: "mod+,",
-          onSelect: () => {
-            mainWindowOpen.set(true);
-            settingsOpen.set(true);
-          },
-        },
+        settingsItem,
         { type: "separator" },
         {
           label: "退出 Echo",
@@ -274,10 +183,10 @@ export default function App() {
     });
   });
 
-  const hasActiveSession = computed(() => Boolean(activeSession()));
+  const hasActiveSession = computed(() => Boolean(app.activeSession()));
   effect(() => {
-    const isActive = recState() !== "idle";
-    const isPaused = recState() === "paused";
+    const isActive = app.recState() !== "idle";
+    const isPaused = app.recState() === "paused";
     const hasSession = hasActiveSession();
 
     Menu.setApplicationMenu([
@@ -286,14 +195,7 @@ export default function App() {
         submenu: [
           { role: "about", label: "关于 Echo" },
           { type: "separator" },
-          {
-            label: "设置...",
-            shortcut: "mod+,",
-            onSelect: () => {
-              mainWindowOpen.set(true);
-              settingsOpen.set(true);
-            },
-          },
+          settingsItem,
           { type: "separator" },
           { role: "hide", label: "隐藏 Echo" },
           { role: "hideOthers" },
@@ -317,28 +219,14 @@ export default function App() {
       {
         label: "录音",
         submenu: [
-          {
-            label: isActive ? "停止录音" : "开始录音",
-            shortcut: "mod+shift+r",
-            onSelect: () => void (isActive ? stopRecording() : startRecording(false)),
-          },
-          {
-            label: isPaused ? "继续录音" : "暂停录音",
-            shortcut: "mod+shift+p",
-            disabled: !isActive,
-            onSelect: () => void togglePauseRecording(),
-          },
-          {
-            label: "给当前句打书签",
-            shortcut: "mod+shift+b",
-            disabled: !hasSession,
-            onSelect: () => void bookmarkLatest(),
-          },
+          recordItem(isActive),
+          { ...pauseItem(isPaused), disabled: !isActive },
+          { ...bookmarkItem, disabled: !hasSession },
           { type: "separator" },
           {
             label: "导出当前会话...",
             disabled: !hasSession,
-            onSelect: () => void openExportModal("md"),
+            onSelect: () => void app.openExportModal("md"),
           },
         ],
       },
@@ -347,19 +235,19 @@ export default function App() {
         submenu: [
           {
             label: "搜索转写内容",
-            shortcut: "mod+k",
+            shortcut: shortcuts.search.key,
             onSelect: () => {
-              mainWindowOpen.set(true);
+              app.mainWindowOpen.set(true);
               focusSearchInput();
             },
           },
           {
-            label: hudVisible() ? "隐藏悬浮字幕" : "显示悬浮字幕",
-            onSelect: () => hudVisible.set(!hudVisible()),
+            label: app.hudVisible() ? "隐藏悬浮字幕" : "显示悬浮字幕",
+            onSelect: () => app.hudVisible.set(!app.hudVisible()),
           },
           {
-            label: theme() === "dark" ? "切换到浅色主题" : "切换到暗黑主题",
-            onSelect: () => toggleTheme(),
+            label: app.theme() === "dark" ? "切换到浅色主题" : "切换到暗黑主题",
+            onSelect: () => app.toggleTheme(),
           },
         ],
       },
@@ -379,17 +267,17 @@ export default function App() {
         minSize={{ width: 780, height: 520 }}
         titleBar={{ style: "hidden", height: 42 }}
         restoreBounds
-        open={mainWindowOpen()}
+        open={app.mainWindowOpen()}
         closeOnPress={false}
         onClosePress={() => {
-          if (keepInBackground()) {
-            mainWindowOpen.set(false);
-            showToast("主窗口已隐藏，后台继续运行");
+          if (app.keepInBackground()) {
+            app.mainWindowOpen.set(false);
+            app.showToast("主窗口已隐藏，后台继续运行");
           } else {
             Application.quit();
           }
         }}
-        onOpenChange={({ open }) => mainWindowOpen.set(open)}
+        onOpenChange={({ open }) => app.mainWindowOpen.set(open)}
       >
         <MainWindowBody />
       </Window>

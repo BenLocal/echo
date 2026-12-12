@@ -1,181 +1,174 @@
 import { Clipboard, Scroll, Text, View, effect, signal, type JSX } from "nsh";
-import { Button, Input, Slider, Switch } from "nsh/base";
-import { EchoNative, type AudioDeviceDto, type LocalModelDto } from "echo-native";
+import { shortcuts } from "../shortcuts";
+import { NumberSlider } from "../components/NumberSlider";
+import { Button, Input, Switch } from "nsh/base";
+import { EchoNative, type AppConfig, type AudioDeviceDto } from "echo-native";
 import { SvgIcon, type IconName } from "../components/Icons";
-import {
-  asrMode,
-  audioCodec,
-  audioTestActive,
-  audioTestDb,
-  audioTestElapsedMs,
-  audioTestError,
-  audioTestHasSignal,
-  audioTestInfo,
-  audioTestLevel,
-  audioTestWarningBadge,
-  audioTestWarningMessage,
-  autoLaunch,
-  builtinCloudProviders,
-  cloudApiKey,
-  cloudEndpoint,
-  cloudProvider,
-  cloudProviderSupported,
-  cloudTestStatus,
-  colors,
-  devices,
-  echoCancellation,
-  effectiveFinalColor,
-  effectivePendingColor,
-  finalCaptionColor,
-  formatBytes,
-  hudBackgroundColor,
-  hudSize,
-  hudSolid,
-  inputSource,
-  iflytekApiKey,
-  iflytekApiSecret,
-  iflytekEndpoint,
-  keepInBackground,
-  localModel,
-  localModels,
-  micDevice,
-  micNoiseSuppression,
-  openDataFolder,
-  optionalCloudProvider,
-  pendingCaptionColor,
-  persistConfig,
-  rebuildFts,
-  recSessionId,
-  settingsOpen,
-  settingsTab,
-  showToast,
-  startAudioTest,
-  stopAudioTest,
-  storageStats,
-  systemAudioStatus,
-  testCloudAsr,
-  theme,
-  toggleAutoLaunch,
-  usesOptionalCloudProvider,
-  vadSilenceMs,
-  type HudSize,
-  type SettingsTab,
-} from "../store/app";
+import * as app from "../store/app";
 import { FINAL_COLOR_SWATCHES, HUD_FONT_SIZES, PENDING_COLOR_SWATCHES } from "../store/theme";
 
-const NAV_ITEMS: readonly { id: SettingsTab; label: string; icon: IconName }[] = [
+const { colors } = app;
+
+const NAV_ITEMS: readonly { id: app.SettingsTab; label: string; icon: IconName }[] = [
   { id: "general", label: "通用", icon: "settings" },
   { id: "audio", label: "音频", icon: "mic" },
   { id: "asr", label: "转写", icon: "wave" },
   { id: "storage", label: "存储与快捷键", icon: "database" },
 ];
 
-interface ShortcutEntry {
-  label: string;
-  keys: readonly string[];
-}
+const SHORTCUTS = Object.values(shortcuts);
 
-const SHORTCUTS: readonly ShortcutEntry[] = [
-  { label: "搜索转写内容", keys: ["⌘", "K"] },
-  { label: "开始 / 停止录音（全局）", keys: ["⌘", "⇧", "R"] },
-  { label: "暂停 / 继续录音（全局）", keys: ["⌘", "⇧", "P"] },
-  { label: "当前句打书签（全局）", keys: ["⌘", "⇧", "B"] },
-  { label: "播放 / 暂停音频", keys: ["Space"] },
-  { label: "打开设置", keys: ["⌘", ","] },
-];
-
-function SettingsRow(props: {
+interface RowLabel {
   label: string;
   desc: string;
+}
+
+function SettingsAction(props: {
+  label: string;
+  run: () => void;
+  testID?: string;
+  icon?: IconName;
+  disabled?: boolean;
+}) {
+  return (
+    <Button
+      onPress={props.run} testID={props.testID} disabled={props.disabled}
+      class="h-8 px-3 rounded-[6px] border border-border bg-card flex-row items-center justify-center gap-1.5"
+      hoverStyle={{ backgroundColor: colors().surfaceHover }}
+    >
+      <If when={props.icon}>{() => <SvgIcon name={props.icon!} size={13} color={() => colors().muted} />}</If>
+      <Text class="text-[12px] text-foreground">{props.label}</Text>
+    </Button>
+  );
+}
+
+function OptionCard(props: RowLabel & {
+  selected: boolean;
+  onPress: () => void;
+  device?: boolean;
+  children: JSX.Element;
+}) {
+  return (
+    <Button
+      onPress={props.onPress}
+      class={props.device
+        ? "flex-row items-center justify-between px-3 py-2.5 rounded-[7px] border"
+        : "flex-row items-center justify-between p-3 rounded-[7px] border"}
+      style={{
+        borderColor: props.selected ? colors().fg : colors().border,
+        backgroundColor: props.selected ? colors().surfaceActive : colors().surface,
+      }}
+      hoverStyle={{ backgroundColor: colors().surfaceHover }}
+    >
+      <View class={props.device ? "flex-1 gap-0.5" : "flex-1 gap-[3px]"}>
+        <Text class={props.device ? "text-[12.5px] font-medium text-foreground" : "text-[13px] font-medium text-foreground"}>
+          {props.label}
+        </Text>
+        <Text class={props.device ? "font-mono text-[11px] text-muted-foreground" : "text-[11.5px] text-muted-foreground"}>
+          {props.desc}
+        </Text>
+      </View>
+      {props.children}
+    </Button>
+  );
+}
+
+function SettingsRow(props: RowLabel & {
   last?: boolean;
   children: JSX.Element;
 }) {
   return (
     <View
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: 16,
-        paddingVertical: 14,
-        borderBottomWidth: props.last ? 0 : 1,
-        borderColor: colors().border,
-      }}
+      class="flex-row items-center justify-between gap-4 py-3.5 border-border"
+      style={{ borderBottomWidth: props.last ? 0 : 1 }}
     >
-      <View style={{ flex: 1, gap: 2 }}>
-        <Text style={{ fontSize: 13, fontWeight: "500", color: colors().fg }}>
+      <View class="flex-1 gap-0.5">
+        <Text class="text-[13px] font-medium text-foreground">
           {props.label}
         </Text>
-        <Text style={{ fontSize: 11.5, color: colors().muted }}>{props.desc}</Text>
+        <Text class="text-[11.5px] text-muted-foreground">{props.desc}</Text>
       </View>
-      <View style={{ flexShrink: 0 }}>{props.children}</View>
+      <View class="shrink-0">{props.children}</View>
     </View>
   );
 }
 
-function SegmentedGroup<T extends string>(props: {
-  options: readonly { value: T; label: string; testID?: string }[];
-  current: () => T;
-  onSelect: (val: T) => void;
+type ChoiceField = keyof AppConfig & keyof typeof app;
+
+function ChoiceSetting<K extends ChoiceField>(props: RowLabel & {
+  field: K;
+  options: readonly (readonly [value: ReturnType<typeof app[K]>, label: string, testID?: string])[];
+  onSelect?: (value: ReturnType<typeof app[K]>) => void;
+}) {
+  function select(value: ReturnType<typeof app[K]>) {
+    if (props.onSelect) props.onSelect(value);
+    else void app.persistConfig({ [props.field]: value });
+  }
+  return (
+    <SettingsRow label={props.label} desc={props.desc}>
+      <View class="flex-row bg-card border border-border rounded-[6px] p-0.5 gap-0.5">
+        <Each of={props.options}>
+          {(opt) => {
+            const active = () => app[props.field]() === opt()[0];
+            return (
+              <Button
+                testID={opt()[2]}
+                onPress={() => select(opt()[0])}
+                class="px-2.5 h-6.5 rounded-[4px] items-center justify-center"
+                style={{ backgroundColor: active() ? colors().surfaceActive : "transparent" }}
+                hoverStyle={{ backgroundColor: active() ? colors().surfaceActive : colors().surfaceHover }}
+              >
+                <Text
+                  class="text-[12px]"
+                  style={{ fontWeight: active() ? "500" : "400", color: active() ? colors().fg : colors().muted }}
+                >
+                  {opt()[1]}
+                </Text>
+              </Button>
+            );
+          }}
+        </Each>
+      </View>
+    </SettingsRow>
+  );
+}
+
+function ToggleSetting(props: RowLabel & {
+  current: () => boolean;
+  onChange: (checked: boolean) => void;
+  last?: boolean;
 }) {
   return (
-    <View
-      style={{
-        flexDirection: "row",
-        backgroundColor: colors().surface,
-        borderWidth: 1,
-        borderColor: colors().border,
-        borderRadius: 6,
-        padding: 2,
-        gap: 2,
-      }}
-    >
-      <Each of={props.options}>
-        {(opt) => {
-          const active = () => props.current() === opt().value;
-          return (
-            <Button
-              testID={opt().testID}
-              onPress={() => props.onSelect(opt().value)}
-              style={{
-                paddingHorizontal: 10,
-                height: 26,
-                borderRadius: 4,
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: active() ? colors().surfaceActive : "transparent",
-              }}
-              hoverStyle={{
-                backgroundColor: active() ? colors().surfaceActive : colors().surfaceHover,
-              }}
-            >
-              <Text
-                style={{
-                  fontSize: 12,
-                  fontWeight: active() ? "500" : "400",
-                  color: active() ? colors().fg : colors().muted,
-                }}
-              >
-                {opt().label}
-              </Text>
-            </Button>
-          );
+    <SettingsRow label={props.label} desc={props.desc} last={props.last}>
+      <Switch
+        accessibilityLabel={props.label}
+        checked={props.current()}
+        onChange={({ checked }) => props.onChange(checked)}
+        style={{ flexDirection: "row", alignItems: "center" }}
+        trackStyle={{
+          width: 34, height: 20, borderRadius: 999, padding: 2, justifyContent: "center",
+          backgroundColor: props.current() ? colors().rec : colors().surfaceHover,
         }}
-      </Each>
-    </View>
+        thumbStyle={{
+          width: 16, height: 16, borderRadius: 999, backgroundColor: "#ffffff",
+          transform: [{ translateX: props.current() ? 14 : 0 }],
+        }}
+      />
+    </SettingsRow>
   );
 }
 
 function ColorSwatchPicker(props: {
   swatches: readonly { hex: string; label: string }[];
-  value: () => string | null;
   effective: () => string;
-  defaultColor: string;
   inputTestID: string;
   onChange: (hex: string | null) => void;
 }) {
+  const update = (value: string) => {
+    if (/^#[0-9a-f]{6}$/i.test(value.trim())) props.onChange(value.trim());
+  };
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+    <View class="flex-row items-center gap-1.5">
       <Each of={props.swatches}>
         {(swatch) => {
           const active = () => props.effective().toLowerCase() === swatch().hex.toLowerCase();
@@ -183,10 +176,8 @@ function ColorSwatchPicker(props: {
             <Button
               accessibilityLabel={`选择颜色 ${swatch().label}`}
               onPress={() => props.onChange(swatch().hex)}
+              class="w-4.5 h-4.5 rounded-full"
               style={{
-                width: 18,
-                height: 18,
-                borderRadius: 999,
                 backgroundColor: swatch().hex,
                 borderWidth: active() ? 2 : 1,
                 borderColor: active() ? colors().fg : colors().borderStrong,
@@ -197,43 +188,15 @@ function ColorSwatchPicker(props: {
       </Each>
       <Input
         testID={props.inputTestID}
-        value={props.value() ?? props.defaultColor}
-        onChange={({ value }) => {
-          if (/^#[0-9a-fA-F]{6}$/.test(value.trim())) {
-            props.onChange(value.trim());
-          }
-        }}
-        onSubmit={({ text }) => {
-          if (/^#[0-9a-fA-F]{6}$/.test(text.trim())) {
-            props.onChange(text.trim());
-          }
-        }}
-        style={{
-          width: 74,
-          height: 26,
-          paddingHorizontal: 6,
-          borderRadius: 5,
-          borderWidth: 1,
-          borderColor: colors().border,
-          backgroundColor: colors().surface,
-          color: colors().fg,
-          fontSize: 11,
-        }}
-        class="font-mono"
+        value={props.effective()}
+        onChange={({ value }) => update(value)}
+        onSubmit={({ text }) => update(text)}
+        class="font-mono w-18.5 h-6.5 px-1.5 rounded-[5px] border border-border bg-card text-foreground text-[11px]"
       />
       <Button
         accessibilityLabel="恢复默认颜色"
         onPress={() => props.onChange(null)}
-        style={{
-          width: 26,
-          height: 26,
-          borderRadius: 5,
-          borderWidth: 1,
-          borderColor: colors().border,
-          backgroundColor: colors().surface,
-          alignItems: "center",
-          justifyContent: "center",
-        }}
+        class="w-6.5 h-6.5 rounded-[5px] border border-border bg-card items-center justify-center"
         hoverStyle={{ backgroundColor: colors().surfaceHover }}
       >
         <SvgIcon name="reset" size={12} color={() => colors().muted} />
@@ -242,176 +205,96 @@ function ColorSwatchPicker(props: {
   );
 }
 
+function PaneTitle(props: { title: string; description: string }) {
+  return (
+    <View>
+      <Text class="text-[16px] font-semibold text-foreground">{props.title}</Text>
+      <Text class="text-[12.5px] text-muted-foreground mt-1">{props.description}</Text>
+    </View>
+  );
+}
+
 function GeneralPane() {
   return (
-    <View style={{ gap: 22 }}>
-      <View>
-        <Text style={{ fontSize: 16, fontWeight: "600", color: colors().fg }}>通用设置</Text>
-        <Text style={{ fontSize: 12.5, color: colors().muted, marginTop: 4 }}>
-          配置外观主题、悬浮字幕样式和后台行为。
-        </Text>
-      </View>
+    <View class="gap-5.5">
+      <PaneTitle title="通用设置" description="配置外观主题、悬浮字幕样式和后台行为。" />
 
       <View>
-        <SettingsRow label="外观主题" desc="切换暗黑或浅色界面">
-          <SegmentedGroup<"dark" | "light">
-            current={() => theme()}
-            onSelect={(val) => {
-              void persistConfig({ theme: val });
-            }}
-            options={[
-              { value: "dark", label: "暗黑", testID: "theme-dark-btn" },
-              { value: "light", label: "浅色", testID: "theme-light-btn" },
-            ]}
-          />
-        </SettingsRow>
+        <ChoiceSetting
+          label="外观主题" desc="切换暗黑或浅色界面"
+          field="theme"
+          options={[["dark", "暗黑", "theme-dark-btn"], ["light", "浅色", "theme-light-btn"]]}
+        />
 
-        <SettingsRow label="HUD 字幕字号" desc="调节悬浮字幕条显示字号">
-          <SegmentedGroup<HudSize>
-            current={() => hudSize()}
-            onSelect={(val) => {
-              hudSize.set(val);
-              void persistConfig({ hudSize: val });
-            }}
-            options={[
-              { value: "sm", label: "S" },
-              { value: "md", label: "M" },
-              { value: "lg", label: "L" },
-            ]}
-          />
-        </SettingsRow>
+        <ChoiceSetting
+          label="HUD 字幕字号" desc="调节悬浮字幕条显示字号"
+          field="hudSize"
+          options={[["sm", "S"], ["md", "M"], ["lg", "L"]]}
+        />
 
-        <SettingsRow label="HUD 背景样式" desc="半透明磨砂或实色背景">
-          <SegmentedGroup<"translucent" | "solid">
-            current={() => (hudSolid() ? "solid" : "translucent")}
-            onSelect={(val) => {
-              const solid = val === "solid";
-              hudSolid.set(solid);
-              void persistConfig({ hudSolid: solid });
-            }}
-            options={[
-              { value: "translucent", label: "半透明" },
-              { value: "solid", label: "实色" },
-            ]}
-          />
-        </SettingsRow>
+        <ChoiceSetting
+          label="HUD 背景样式" desc="半透明磨砂或实色背景"
+          field="hudSolid"
+          options={[[false, "半透明"], [true, "实色"]]}
+        />
 
         <SettingsRow label="已识别字幕颜色" desc="悬浮窗与预览中已确定句子的颜色">
           <ColorSwatchPicker
             swatches={FINAL_COLOR_SWATCHES}
-            value={() => finalCaptionColor()}
-            effective={() => effectiveFinalColor()}
-            defaultColor={theme() === "dark" ? "#ededed" : "#111111"}
+            effective={app.effectiveFinalColor}
             inputTestID="final-color-input"
-            onChange={(hex) => {
-              finalCaptionColor.set(hex);
-              void persistConfig({ finalCaptionColor: hex });
-            }}
+            onChange={(hex) => void app.persistConfig({ finalCaptionColor: hex })}
           />
         </SettingsRow>
 
         <SettingsRow label="待确定字幕颜色" desc="正在识别中的实时句子高亮色">
           <ColorSwatchPicker
             swatches={PENDING_COLOR_SWATCHES}
-            value={() => pendingCaptionColor()}
-            effective={() => effectivePendingColor()}
-            defaultColor={theme() === "dark" ? "#60a5fa" : "#0284c7"}
+            effective={app.effectivePendingColor}
             inputTestID="pending-color-input"
-            onChange={(hex) => {
-              pendingCaptionColor.set(hex);
-              void persistConfig({ pendingCaptionColor: hex });
-            }}
+            onChange={(hex) => void app.persistConfig({ pendingCaptionColor: hex })}
           />
         </SettingsRow>
       </View>
 
       {/* Live Caption Preview */}
       <View
-        style={{
-          padding: 14,
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: colors().border,
-          backgroundColor: hudBackgroundColor(),
-          gap: 6,
-        }}
+        class="p-3.5 rounded-[8px] border border-border gap-1.5"
+        style={{ backgroundColor: app.hudBackgroundColor() }}
       >
-        <Text style={{ fontSize: 10.5, color: colors().muted }} class="font-mono">
+        <Text class="font-mono text-[10.5px] text-muted-foreground">
           CAPTION PREVIEW
         </Text>
         <Text
           style={{
-            fontSize: HUD_FONT_SIZES[hudSize()],
-            color: effectiveFinalColor(),
+            fontSize: HUD_FONT_SIZES[app.hudSize()],
+            color: app.effectiveFinalColor(),
             opacity: 0.78,
           }}
         >
           这是已经确认识别完成的上一句字幕效果。
         </Text>
         <View
-          style={{
-            borderLeftWidth: 2,
-            borderColor: effectivePendingColor(),
-            paddingLeft: 8,
-          }}
+          class="pl-2" style={{ borderLeftWidth: 2, borderColor: app.effectivePendingColor() }}
         >
-          <Text style={{ fontSize: HUD_FONT_SIZES[hudSize()], color: effectivePendingColor() }}>
+          <Text style={{ fontSize: HUD_FONT_SIZES[app.hudSize()], color: app.effectivePendingColor() }}>
             这是正在流式识别中的待确定句子...
           </Text>
         </View>
       </View>
 
       <View>
-        <SettingsRow label="关闭窗口时保持后台常驻" desc="关闭主窗口后继续保留托盘与全局快捷键">
-          <Switch
-            accessibilityLabel="关闭窗口时保持后台常驻"
-            checked={keepInBackground()}
-            onChange={({ checked }) => {
-              keepInBackground.set(checked);
-              void persistConfig({ keepInBackground: checked });
-            }}
-            style={{ flexDirection: "row", alignItems: "center" }}
-            trackStyle={{
-              width: 34,
-              height: 20,
-              borderRadius: 999,
-              padding: 2,
-              backgroundColor: keepInBackground() ? colors().rec : colors().surfaceHover,
-              justifyContent: "center",
-            }}
-            thumbStyle={{
-              width: 16,
-              height: 16,
-              borderRadius: 999,
-              backgroundColor: "#ffffff",
-              transform: [{ translateX: keepInBackground() ? 14 : 0 }],
-            }}
-          />
-        </SettingsRow>
-
-        <SettingsRow label="登录系统时自动启动" desc="开机后静默驻留在菜单栏托盘" last>
-          <Switch
-            accessibilityLabel="登录系统时自动启动"
-            checked={autoLaunch()}
-            onChange={() => void toggleAutoLaunch()}
-            style={{ flexDirection: "row", alignItems: "center" }}
-            trackStyle={{
-              width: 34,
-              height: 20,
-              borderRadius: 999,
-              padding: 2,
-              backgroundColor: autoLaunch() ? colors().rec : colors().surfaceHover,
-              justifyContent: "center",
-            }}
-            thumbStyle={{
-              width: 16,
-              height: 16,
-              borderRadius: 999,
-              backgroundColor: "#ffffff",
-              transform: [{ translateX: autoLaunch() ? 14 : 0 }],
-            }}
-          />
-        </SettingsRow>
+        <ToggleSetting
+          label="关闭窗口时保持后台常驻" desc="关闭主窗口后继续保留托盘与全局快捷键"
+          current={app.keepInBackground}
+          onChange={(checked) => void app.persistConfig({ keepInBackground: checked })}
+        />
+        <ToggleSetting
+          label="登录系统时自动启动" desc="开机后静默驻留在菜单栏托盘"
+          current={app.autoLaunch}
+          onChange={() => void app.toggleAutoLaunch()}
+          last
+        />
       </View>
     </View>
   );
@@ -421,48 +304,48 @@ const TEST_METER_BARS = Array.from({ length: 20 }, (_, i) => i);
 
 function AudioPane() {
   const micList = (): AudioDeviceDto[] => {
-    const list = devices().filter((d) => !d.isMonitor);
+    const list = app.devices().filter((d) => !d.isMonitor);
     return list.length > 0
       ? list
       : [{ id: "default", name: "系统默认麦克风", isDefault: true, isMonitor: false }];
   };
 
-  const sysAudioReady = () => !systemAudioStatus().includes("未") && !systemAudioStatus().includes("降级");
+  const sysAudioReady = () => !app.systemAudioStatus().includes("未") && !app.systemAudioStatus().includes("降级");
 
   const testBadge = () => {
-    if (!audioTestActive()) {
+    if (!app.audioTestActive()) {
       return { text: "待机", color: colors().muted };
     }
-    if (audioTestHasSignal()) {
+    if (app.audioTestMeter().hasSignal) {
       return { text: "检测到声音", color: colors().ok };
     }
-    if (audioTestWarningBadge()) {
-      return { text: audioTestWarningBadge()!, color: colors().bookmark };
+    if (app.audioTestMeter().warningBadge) {
+      return { text: app.audioTestMeter().warningBadge!, color: colors().bookmark };
     }
-    if (audioTestElapsedMs() >= 1500) {
+    if (app.audioTestMeter().elapsedMs >= 1500) {
       return { text: "全零静音（请检查权限）", color: colors().bookmark };
     }
     return { text: "正在监听...", color: colors().pending };
   };
 
   const dbLabel = () => {
-    const db = audioTestDb();
+    const db = app.audioTestMeter().db;
     return db <= -90 ? "-∞ dB" : `${db.toFixed(1)} dB`;
   };
 
   const testHint = () => {
-    if (audioTestError()) {
-      return audioTestError()!;
+    if (app.audioTestError()) {
+      return app.audioTestError()!;
     }
-    if (audioTestActive()) {
-      const info = audioTestInfo();
+    if (app.audioTestActive()) {
+      const info = app.audioTestInfo();
       const base = info
         ? `${info.deviceName} · ${info.sampleRate} Hz · ${info.channels} ch`
         : "正在采集";
-      if (!audioTestHasSignal() && audioTestWarningMessage()) {
-        return `${base} · ${audioTestWarningMessage()}`;
+      if (!app.audioTestMeter().hasSignal && app.audioTestMeter().warningMessage) {
+        return `${base} · ${app.audioTestMeter().warningMessage}`;
       }
-      if (!audioTestHasSignal() && audioTestElapsedMs() >= 1500) {
+      if (!app.audioTestMeter().hasSignal && app.audioTestMeter().elapsedMs >= 1500) {
         return `${base} · 持续检测到全零静音：请确认麦克风权限与输入设备状态`;
       }
       return base;
@@ -471,83 +354,44 @@ function AudioPane() {
   };
 
   return (
-    <View style={{ gap: 22 }}>
-      <View>
-        <Text style={{ fontSize: 16, fontWeight: "600", color: colors().fg }}>音频配置</Text>
-        <Text style={{ fontSize: 12.5, color: colors().muted, marginTop: 4 }}>
-          管理输入源、采集设备与无损单文件编码格式。
-        </Text>
-      </View>
+    <View class="gap-5.5">
+      <PaneTitle title="音频配置" description="管理输入源、采集设备与无损单文件编码格式。" />
 
       <View>
-        <SettingsRow label="默认输入源" desc="切换只录麦克风或同时采集系统内录">
-          <SegmentedGroup<"mic" | "mixed">
-            current={() => inputSource()}
-            onSelect={(val) => {
-              inputSource.set(val);
-              void persistConfig({ inputSource: val });
-            }}
-            options={[
-              { value: "mic", label: "麦克风" },
-              { value: "mixed", label: "系统 + 麦克风" },
-            ]}
-          />
-        </SettingsRow>
+        <ChoiceSetting
+          label="默认输入源" desc="切换只录麦克风或同时采集系统内录"
+          field="inputSource"
+          options={[["mic", "麦克风"], ["mixed", "系统 + 麦克风"]]}
+        />
 
-        <SettingsRow label="回声消除" desc="自动模式下，系统声音与麦克风一起录制时开启。设置在下次录音生效">
-          <SegmentedGroup<"auto" | "off" | "on">
-            current={() => echoCancellation() === null ? "auto" : echoCancellation() ? "on" : "off"}
-            onSelect={(value) => void persistConfig({ echoCancellation: value === "auto" ? null : value === "on" })}
-            options={[
-              { value: "auto", label: "自动", testID: "echo-cancellation-auto" },
-              { value: "off", label: "关闭", testID: "echo-cancellation-off" },
-              { value: "on", label: "开启", testID: "echo-cancellation-on" },
-            ]}
-          />
-        </SettingsRow>
+        <ChoiceSetting
+          label="回声消除" desc="自动模式下，系统声音与麦克风一起录制时开启。设置在下次录音生效"
+          field="echoCancellation"
+          options={[
+            [null, "自动", "echo-cancellation-auto"],
+            [false, "关闭", "echo-cancellation-off"],
+            [true, "开启", "echo-cancellation-on"],
+          ]}
+        />
 
-        <SettingsRow label="麦克风降噪" desc="使用 GTCRN 抑制环境噪声，录音期间也可切换">
-          <SegmentedGroup<"off" | "on">
-            current={() => (micNoiseSuppression() ? "on" : "off")}
-            onSelect={(value) => void persistConfig({ micNoiseSuppression: value === "on" })}
-            options={[
-              { value: "off", label: "关闭", testID: "mic-noise-off" },
-              { value: "on", label: "开启", testID: "mic-noise-on" },
-            ]}
-          />
-        </SettingsRow>
+        <ChoiceSetting
+          label="麦克风降噪" desc="使用 GTCRN 抑制环境噪声，录音期间也可切换"
+          field="micNoiseSuppression"
+          options={[[false, "关闭", "mic-noise-off"], [true, "开启", "mic-noise-on"]]}
+        />
 
-        <SettingsRow label="音频编码格式" desc="每场录音输出单文件，FLAC 体积比 WAV 小约 55%">
-          <SegmentedGroup<string>
-            current={() => audioCodec()}
-            onSelect={(val) => {
-              audioCodec.set(val);
-              void persistConfig({ audioCodec: val });
-            }}
-            options={[
-              { value: "FLAC 16kHz", label: "FLAC" },
-              { value: "OGG Vorbis", label: "OGG" },
-              { value: "WAV 16kHz", label: "WAV" },
-            ]}
-          />
-        </SettingsRow>
+        <ChoiceSetting
+          label="音频编码格式" desc="每场录音保存一个文件。此版本选择 OGG 时保存为 FLAC"
+          field="audioCodec"
+          options={[["FLAC 16kHz", "FLAC"], ["OGG Vorbis", "OGG"], ["WAV 16kHz", "WAV"]]}
+        />
 
-        <SettingsRow label="系统音频采集状态" desc={systemAudioStatus()} last>
+        <SettingsRow label="系统音频采集状态" desc={app.systemAudioStatus()} last>
           <View
-            style={{
-              paddingHorizontal: 9,
-              paddingVertical: 4,
-              borderRadius: 999,
-              borderWidth: 1,
-              borderColor: colors().border,
-              backgroundColor: colors().surface,
-            }}
+            class="px-[9px] py-1 rounded-full border border-border bg-card"
           >
             <Text
-              style={{
-                fontSize: 11.5,
-                color: sysAudioReady() ? colors().ok : colors().bookmark,
-              }}
+              class="text-[11.5px]" style={{ color: sysAudioReady() ? colors().ok : colors().bookmark }}
             >
               {sysAudioReady() ? "已就绪" : "降级为麦克风"}
             </Text>
@@ -558,68 +402,47 @@ function AudioPane() {
       {/* Live Microphone Input Test Card */}
       <View
         testID="audio-test-card"
-        style={{
-          padding: 14,
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: audioTestError() ? colors().recBorder : colors().border,
-          backgroundColor: colors().surface,
-          gap: 10,
-        }}
+        class="p-3.5 rounded-[8px] border bg-card gap-2.5"
+        style={{ borderColor: app.audioTestError() ? colors().recBorder : colors().border }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <Text style={{ fontSize: 13, fontWeight: "500", color: colors().fg }}>
+        <View class="flex-row items-center justify-between gap-2.5">
+          <View class="flex-row items-center gap-2">
+            <Text class="text-[13px] font-medium text-foreground">
               输入音量测试
             </Text>
             <View
-              style={{
-                paddingHorizontal: 8,
-                paddingVertical: 2,
-                borderRadius: 999,
-                borderWidth: 1,
-                borderColor: colors().border,
-                backgroundColor: colors().canvas,
-              }}
+              class="px-2 py-0.5 rounded-full border border-border bg-primary-foreground"
             >
-              <Text style={{ fontSize: 11, color: testBadge().color }}>{testBadge().text}</Text>
+              <Text class="text-[11px]" style={{ color: testBadge().color }}>{testBadge().text}</Text>
             </View>
           </View>
 
           <Button
             testID="audio-test-btn"
-            onPress={() => void (audioTestActive() ? stopAudioTest() : startAudioTest())}
+            onPress={() => void (app.audioTestActive() ? app.stopAudioTest() : app.startAudioTest())}
+            class="h-7 px-3 rounded-[6px] border items-center justify-center"
             style={{
-              height: 28,
-              paddingHorizontal: 12,
-              borderRadius: 6,
-              borderWidth: 1,
-              borderColor: audioTestActive() ? colors().recBorder : colors().border,
-              backgroundColor: audioTestActive() ? colors().recSoft : colors().surfaceElevated,
-              alignItems: "center",
-              justifyContent: "center",
+              borderColor: app.audioTestActive() ? colors().recBorder : colors().border,
+              backgroundColor: app.audioTestActive() ? colors().recSoft : colors().surfaceElevated,
             }}
             hoverStyle={{
-              backgroundColor: audioTestActive() ? colors().recSoft : colors().surfaceHover,
+              backgroundColor: app.audioTestActive() ? colors().recSoft : colors().surfaceHover,
             }}
           >
             <Text
-              style={{
-                fontSize: 12,
-                fontWeight: "500",
-                color: audioTestActive() ? colors().rec : colors().fg,
-              }}
+              class="text-[12px] font-medium"
+              style={{ color: app.audioTestActive() ? colors().rec : colors().fg }}
             >
-              {audioTestActive() ? "停止测试" : "开始测试"}
+              {app.audioTestActive() ? "停止测试" : "开始测试"}
             </Text>
           </Button>
         </View>
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-          <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 4, height: 14 }}>
+        <View class="flex-row items-center gap-2.5">
+          <View class="flex-1 flex-row items-center gap-1 h-3.5">
             <Each of={TEST_METER_BARS}>
               {(idx) => {
-                const active = () => audioTestActive() && idx() / TEST_METER_BARS.length < audioTestLevel();
+                const active = () => app.audioTestActive() && idx() / TEST_METER_BARS.length < app.audioTestMeter().level;
                 const barColor = () => {
                   if (!active()) return colors().surfaceElevated;
                   if (idx() >= 17) return colors().rec;
@@ -628,12 +451,8 @@ function AudioPane() {
                 };
                 return (
                   <View
-                    style={{
-                      flex: 1,
-                      height: active() ? 10 : 6,
-                      borderRadius: 2,
-                      backgroundColor: barColor(),
-                    }}
+                    class="flex-1 rounded-[2px]"
+                    style={{ height: active() ? 10 : 6, backgroundColor: barColor() }}
                   />
                 );
               }}
@@ -641,316 +460,204 @@ function AudioPane() {
           </View>
 
           <Text
-            class="tabular-nums font-mono"
-            style={{ width: 64, textAlign: "right", fontSize: 11, color: colors().muted }}
+            class="tabular-nums font-mono w-16 text-right text-[11px] text-muted-foreground"
           >
-            {audioTestActive() ? dbLabel() : "-- dB"}
+            {app.audioTestActive() ? dbLabel() : "-- dB"}
           </Text>
         </View>
 
         <Text
-          style={{
-            fontSize: 11.5,
-            color: audioTestError() ? colors().rec : colors().muted,
-          }}
+          class="text-[11.5px]" style={{ color: app.audioTestError() ? colors().rec : colors().muted }}
         >
           {testHint()}
         </Text>
       </View>
 
-      <View style={{ gap: 8 }}>
-        <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors().fgSecondary }}>
+      <View class="gap-2">
+        <Text class="text-[12.5px] font-medium" style={{ color: colors().fgSecondary }}>
           输入设备列表
         </Text>
         <Each of={micList()}>
-          {(dev) => {
-            const selected = () =>
-              micDevice() === dev().name || (micDevice() === "default" && dev().isDefault);
-            return (
-              <Button
-                onPress={() => {
-                  micDevice.set(dev().name);
-                  void persistConfig({ micDevice: dev().name });
-                  if (audioTestActive()) {
-                    void startAudioTest(dev().name);
-                  }
-                }}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  paddingHorizontal: 12,
-                  paddingVertical: 10,
-                  borderRadius: 7,
-                  borderWidth: 1,
-                  borderColor: selected() ? colors().fg : colors().border,
-                  backgroundColor: selected() ? colors().surfaceActive : colors().surface,
-                }}
-                hoverStyle={{ backgroundColor: colors().surfaceHover }}
-              >
-                <View style={{ gap: 2 }}>
-                  <Text style={{ fontSize: 12.5, color: colors().fg, fontWeight: "500" }}>
-                    {dev().name}
-                  </Text>
-                  <Text style={{ fontSize: 11, color: colors().muted }} class="font-mono">
-                    {dev().id}
-                  </Text>
-                </View>
-                <If when={dev().isDefault}>
-                  {() => <Text style={{ fontSize: 11, color: colors().muted }}>系统默认</Text>}
-                </If>
-              </Button>
-            );
-          }}
+          {(dev) => (
+            <OptionCard
+              device label={dev().name} desc={dev().id}
+              selected={app.micDevice() === dev().name || (app.micDevice() === "default" && dev().isDefault)}
+              onPress={() => {
+                void app.persistConfig({ micDevice: dev().name });
+                if (app.audioTestActive()) void app.startAudioTest(dev().name);
+              }}
+            >
+              <If when={dev().isDefault}>
+                {() => <Text class="text-[11px] text-muted-foreground">系统默认</Text>}
+              </If>
+            </OptionCard>
+          )}
         </Each>
       </View>
     </View>
   );
 }
 
+function CloudInput(props: {
+  field: "cloudEndpoint" | "cloudApiKey" | "cloudApiSecret";
+  label: string;
+  placeholder: string;
+  masked?: boolean;
+}) {
+  return (
+    <Input
+      testID={props.field}
+      accessibilityLabel={props.label}
+      disabled={!app.cloudProviderSupported()}
+      masked={props.masked}
+      value={app.cloudConnection()[props.field] ?? ""}
+      placeholder={props.placeholder}
+      onChange={({ value }) => app.setCloudField(props.field, value)}
+      class="h-8 px-2.5 rounded-[6px] border border-border bg-card text-foreground text-[12.5px]"
+      style={props.field === "cloudApiKey" ? { flex: 1 } : undefined}
+    />
+  );
+}
+
 function AsrPane() {
   const showKey = signal(false);
   const providerOptions = () => {
-    const optional = optionalCloudProvider();
-    const names = optional ? [...builtinCloudProviders, optional] : builtinCloudProviders;
-    return names.map((name) => ({ value: name, label: name }));
+    const optional = app.optionalCloudProvider();
+    const names = optional ? [...app.builtinCloudProviders, optional] : app.builtinCloudProviders;
+    return names.map((name, i) => [name, name, "cloud-provider-" + i] as const);
   };
   const runningEngine = signal<{ sessionId: string; name: string } | null>(null);
   const engineStatusAvailable = typeof EchoNative.getRecordingAsrEngine === "function";
 
   effect(() => {
-    const sessionId = recSessionId();
+    const sessionId = app.recSessionId();
     if (!sessionId || !engineStatusAvailable) return;
 
     void EchoNative.getRecordingAsrEngine(sessionId)
       .catch(() => null)
       .then((name) => {
-        if (recSessionId() === sessionId) {
+        if (app.recSessionId() === sessionId) {
           runningEngine.set({ sessionId, name: name ?? "引擎状态不可用" });
         }
       });
   });
 
   const engineName = () => {
-    const sessionId = recSessionId();
+    const sessionId = app.recSessionId();
     if (sessionId) {
       if (!engineStatusAvailable) return "引擎状态不可用";
       const engine = runningEngine();
       return engine?.sessionId === sessionId ? engine.name : "正在读取引擎…";
     }
-    if (asrMode() === "cloud") {
-      return cloudProviderSupported() ? cloudProvider() : `${cloudProvider()}（不可用）`;
+    if (app.asrMode() === "cloud") {
+      return app.cloudProviderSupported() ? app.cloudProvider() : `${app.cloudProvider()}（不可用）`;
     }
-    const model = localModels().find((item) => item.id === localModel());
+    const model = app.localModels().find((item) => item.id === app.localModel());
     if (!model) return "正在检测本地模型…";
     return model.downloaded ? model.name : "VAD 回退（仅检测语音）";
   };
 
-  const cloudInputStyle = () => ({
-    height: 32,
-    paddingHorizontal: 10,
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: colors().border,
-    backgroundColor: colors().surface,
-    color: colors().fg,
-    fontSize: 12.5,
-  });
-
   return (
-    <View style={{ gap: 22 }}>
-      <View>
-        <Text style={{ fontSize: 16, fontWeight: "600", color: colors().fg }}>语音转写设置</Text>
-        <Text style={{ fontSize: 12.5, color: colors().muted, marginTop: 4 }}>
-          选择本地离线模型或云端流式 WebSocket 转写服务。
-        </Text>
-      </View>
+    <View class="gap-5.5">
+      <PaneTitle title="语音转写设置" description="选择本地离线模型或云端流式 WebSocket 转写服务。" />
 
       <View>
-        <SettingsRow label="当前转写引擎" desc={recSessionId() ? "本次录音" : "下次录音使用"}>
-          <Text testID="current-asr-engine" style={{ fontSize: 13, fontWeight: "600", color: colors().fg }}>
+        <SettingsRow label="当前转写引擎" desc={app.recSessionId() ? "本次录音" : "下次录音使用"}>
+          <Text testID="current-asr-engine" class="text-[13px] font-semibold text-foreground">
             {engineName()}
           </Text>
         </SettingsRow>
 
-        <SettingsRow label="转写引擎模式" desc="本地离线零外传，或连接云端实时 WebSocket">
-          <SegmentedGroup<"local" | "cloud">
-            current={() => asrMode()}
-            onSelect={(val) => {
-              asrMode.set(val);
-              void persistConfig({ asrMode: val });
-            }}
-            options={[
-              { value: "local", label: "本地离线" },
-              { value: "cloud", label: "云端流式" },
-            ]}
-          />
-        </SettingsRow>
+        <ChoiceSetting
+          label="转写引擎模式" desc="本地离线零外传，或连接云端实时 WebSocket"
+          field="asrMode"
+          options={[["local", "本地离线", "asr-local"], ["cloud", "云端流式", "asr-cloud"]]}
+        />
 
-        <SettingsRow label="VAD 断句静默阈值" desc={`${vadSilenceMs()} ms（停顿超过该时长即切分句段）`}>
-          <View style={{ width: 170 }}>
-            <Slider
-              accessibilityLabel="VAD 断句静默阈值"
-              min={400}
-              max={1500}
-              step={100}
-              value={vadSilenceMs()}
-              onChange={({ value }) => {
-                const ms = Array.isArray(value) ? value[0] : value;
-                vadSilenceMs.set(ms);
-                void persistConfig({ vadSilenceMs: ms });
-              }}
-              trackStyle={{ height: 22, justifyContent: "center" }}
-              indicatorStyle={{
-                height: 4,
-                borderRadius: 999,
-                backgroundColor: colors().surfaceHover,
-              }}
-              rangeStyle={{ borderRadius: 999, backgroundColor: colors().fg }}
-              thumbStyle={{
-                width: 14,
-                height: 14,
-                borderRadius: 999,
-                backgroundColor: colors().fg,
-              }}
+        <SettingsRow label="VAD 断句静默阈值" desc={`${app.vadSilenceMs()} ms（停顿超过该时长即切分句段）`}>
+          <View class="w-42.5">
+            <NumberSlider
+              testID="vad-silence-slider" label="VAD 断句静默阈值"
+              min={400} max={1500} step={100} thumb={14}
+              value={app.vadSilenceMs()}
+              onChange={(ms) => void app.persistConfig({ vadSilenceMs: ms })}
             />
           </View>
         </SettingsRow>
       </View>
 
-      <If when={asrMode() === "local"}>
+      <If when={app.asrMode() === "local"}>
         {() => (
-          <View style={{ gap: 10 }}>
-            <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors().fgSecondary }}>
+          <View class="gap-2.5">
+            <Text class="text-[12.5px] font-medium" style={{ color: colors().fgSecondary }}>
               本地离线模型
             </Text>
-            <Each of={localModels()}>
-              {(m: () => LocalModelDto) => {
-                const selected = () => localModel() === m().id;
-                return (
-                  <Button
-                    onPress={() => {
-                      const nextId = m().id === "paraformer" ? "paraformer" : "sensevoice";
-                      localModel.set(nextId);
-                      void persistConfig({ localModel: nextId });
-                    }}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      padding: 12,
-                      borderRadius: 7,
-                      borderWidth: 1,
-                      borderColor: selected() ? colors().fg : colors().border,
-                      backgroundColor: selected() ? colors().surfaceActive : colors().surface,
-                    }}
-                    hoverStyle={{ backgroundColor: colors().surfaceHover }}
-                  >
-                    <View style={{ flex: 1, gap: 3 }}>
-                      <Text style={{ fontSize: 13, fontWeight: "500", color: colors().fg }}>
-                        {m().name}
-                      </Text>
-                      <Text style={{ fontSize: 11.5, color: colors().muted }}>{m().description}</Text>
-                    </View>
-                    <View style={{ alignItems: "flex-end", gap: 3 }}>
-                      <Text style={{ fontSize: 11, color: colors().muted }} class="font-mono">
-                        {m().sizeLabel}
-                      </Text>
-                      <Text
-                        style={{
-                          fontSize: 11,
-                          color: m().downloaded ? colors().ok : colors().mutedDim,
-                        }}
-                      >
-                        {m().downloaded ? "已安装" : "使用 VAD 回退引擎"}
-                      </Text>
-                    </View>
-                  </Button>
-                );
-              }}
+            <Each of={app.localModels()}>
+              {(m) => (
+                <OptionCard
+                  label={m().name} desc={m().description} selected={app.localModel() === m().id}
+                  onPress={() => void app.persistConfig({ localModel: m().id === "paraformer" ? "paraformer" : "sensevoice" })}
+                >
+                  <View class="items-end gap-[3px]">
+                    <Text class="font-mono text-[11px] text-muted-foreground">{m().sizeLabel}</Text>
+                    <Text class="text-[11px]" style={{ color: m().downloaded ? colors().ok : colors().mutedDim }}>
+                      {m().downloaded ? "已安装" : "使用 VAD 回退引擎"}
+                    </Text>
+                  </View>
+                </OptionCard>
+              )}
             </Each>
           </View>
         )}
       </If>
 
-      <If when={asrMode() === "cloud"}>
+      <If when={app.asrMode() === "cloud"}>
         {() => (
-          <View style={{ gap: 12 }}>
-            <SettingsRow label="云端服务商" desc={cloudProviderSupported() ? "选择实时转写服务" : "所选服务不可用，请选择其他服务"}>
-              <SegmentedGroup<string>
-                current={() => cloudProvider()}
-                onSelect={(val) => {
-                  showKey.set(false);
-                  cloudTestStatus.set(null);
-                  void persistConfig({ cloudProvider: val });
-                }}
-                options={providerOptions()}
-              />
-            </SettingsRow>
+          <View class="gap-3">
+            <ChoiceSetting
+              label="云端服务商"
+              desc={app.cloudProviderSupported() ? "选择实时转写服务" : "所选服务不可用，请选择其他服务"}
+              field="cloudProvider"
+              options={providerOptions()}
+              onSelect={(value) => {
+                showKey.set(false);
+                app.setCloudField("cloudProvider", value);
+              }}
+            />
 
-            <View style={{ gap: 6 }}>
-              <Text style={{ fontSize: 12, color: colors().fgSecondary }}>WebSocket 地址</Text>
-              <Input
-                accessibilityLabel="转写 WebSocket 地址"
-                disabled={!cloudProviderSupported()}
-                value={usesOptionalCloudProvider() ? iflytekEndpoint() : cloudEndpoint()}
-                placeholder={usesOptionalCloudProvider() ? "ws://主机:端口" : "wss://api.deepgram.com/v1/listen"}
-                onChange={({ value }) => {
-                  cloudTestStatus.set(null);
-                  void persistConfig(usesOptionalCloudProvider() ? { iflytekEndpoint: value } : { cloudEndpoint: value });
-                }}
-                style={cloudInputStyle()}
+            <View class="gap-1.5">
+              <Text class="text-[12px]" style={{ color: colors().fgSecondary }}>WebSocket 地址</Text>
+              <CloudInput
+                field="cloudEndpoint" label="转写 WebSocket 地址"
+                placeholder={app.usesOptionalCloudProvider() ? "ws://主机:端口" : "wss://api.deepgram.com/v1/listen"}
               />
             </View>
 
-            <If when={cloudProviderSupported()}>
+            <If when={app.cloudProviderSupported()}>
               {() => (
-                <View style={{ gap: 6 }}>
-                  <Text style={{ fontSize: 12, color: colors().fgSecondary }}>API Key</Text>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                    <Input
-                      accessibilityLabel="转写 API Key"
-                      masked={!showKey()}
-                      value={usesOptionalCloudProvider() ? iflytekApiKey() : cloudApiKey()}
-                      placeholder={usesOptionalCloudProvider() ? "填写服务的 API Key" : "可选（FunASR 内网可留空）"}
-                      onChange={({ value }) => {
-                        cloudTestStatus.set(null);
-                        void persistConfig(usesOptionalCloudProvider() ? { iflytekApiKey: value } : { cloudApiKey: value });
-                      }}
-                      style={{ ...cloudInputStyle(), flex: 1 }}
+                <View class="gap-1.5">
+                  <Text class="text-[12px]" style={{ color: colors().fgSecondary }}>API Key</Text>
+                  <View class="flex-row items-center gap-2">
+                    <CloudInput
+                      field="cloudApiKey" label="转写 API Key" masked={!showKey()}
+                      placeholder={app.usesOptionalCloudProvider() ? "填写服务的 API Key" : "可选（FunASR 内网可留空）"}
                     />
                     <Button
                       accessibilityLabel="切换密钥可见性"
                       onPress={() => showKey.set(!showKey())}
-                      style={{
-                        width: 32,
-                        height: 32,
-                        borderRadius: 6,
-                        borderWidth: 1,
-                        borderColor: colors().border,
-                        backgroundColor: colors().surface,
-                        alignItems: "center",
-                        justifyContent: "center",
-                      }}
+                      class="w-8 h-8 rounded-[6px] border border-border bg-card items-center justify-center"
                       hoverStyle={{ backgroundColor: colors().surfaceHover }}
                     >
                       <SvgIcon name="eye" size={14} color={() => colors().muted} />
                     </Button>
                   </View>
-                  <If when={usesOptionalCloudProvider()}>
+                  <If when={app.usesOptionalCloudProvider()}>
                     {() => (
                       <>
-                        <Text style={{ fontSize: 12, color: colors().fgSecondary }}>API Secret</Text>
-                        <Input
-                          accessibilityLabel="转写 API Secret"
-                          masked={!showKey()}
-                          value={iflytekApiSecret()}
+                        <Text class="text-[12px]" style={{ color: colors().fgSecondary }}>API Secret</Text>
+                        <CloudInput
+                          field="cloudApiSecret" label="转写 API Secret" masked={!showKey()}
                           placeholder="填写服务的签名密钥"
-                          onChange={({ value }) => {
-                            cloudTestStatus.set(null);
-                            void persistConfig({ iflytekApiSecret: value });
-                          }}
-                          style={cloudInputStyle()}
                         />
                       </>
                     )}
@@ -959,28 +666,12 @@ function AsrPane() {
               )}
             </If>
 
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <Button
-                onPress={() => void testCloudAsr()}
-                disabled={!cloudProviderSupported()}
-                style={{
-                  height: 32,
-                  paddingHorizontal: 12,
-                  borderRadius: 6,
-                  borderWidth: 1,
-                  borderColor: colors().border,
-                  backgroundColor: colors().surfaceElevated,
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-                hoverStyle={{ backgroundColor: colors().surfaceHover }}
-              >
-                <Text style={{ fontSize: 12, color: colors().fg }}>测试连接</Text>
-              </Button>
-              <If when={Boolean(cloudTestStatus())}>
+            <View class="flex-row items-center gap-2">
+              <SettingsAction run={app.testCloudAsr} disabled={!app.cloudProviderSupported()} label="测试连接" />
+              <If when={Boolean(app.cloudTestStatus())}>
                 {() => (
-                  <Text style={{ fontSize: 11.5, color: colors().muted }}>
-                    {cloudTestStatus() ?? ""}
+                  <Text class="text-[11.5px] text-muted-foreground">
+                    {app.cloudTestStatus() ?? ""}
                   </Text>
                 )}
               </If>
@@ -993,197 +684,96 @@ function AsrPane() {
 }
 
 function StoragePane() {
-  const stats = () => storageStats();
+  const stats = () => app.storageStats();
   const totalBytes = () => Math.max(1, stats().totalBytes);
   const ratio = (part: number) => Math.max(4, Math.round((part / totalBytes()) * 100));
 
   return (
-    <View style={{ gap: 22 }}>
-      <View>
-        <Text style={{ fontSize: 16, fontWeight: "600", color: colors().fg }}>存储与快捷键</Text>
-        <Text style={{ fontSize: 12.5, color: colors().muted, marginTop: 4 }}>
-          所有音频文件、SQLite 索引和离线模型都保存在本地应用数据目录。
-        </Text>
-      </View>
+    <View class="gap-5.5">
+      <PaneTitle title="存储与快捷键" description="所有音频文件、SQLite 索引和离线模型都保存在本地应用数据目录。" />
 
       {/* Data Directory */}
-      <View style={{ gap: 6 }}>
-        <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors().fgSecondary }}>
+      <View class="gap-1.5">
+        <Text class="text-[12.5px] font-medium" style={{ color: colors().fgSecondary }}>
           数据目录
         </Text>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View class="flex-row items-center gap-2">
           <Input
             readonly
             value={stats().dataDir}
-            style={{
-              flex: 1,
-              height: 32,
-              paddingHorizontal: 10,
-              borderRadius: 6,
-              borderWidth: 1,
-              borderColor: colors().border,
-              backgroundColor: colors().surface,
-              color: colors().muted,
-              fontSize: 11.5,
-            }}
-            class="font-mono"
+            class="font-mono flex-1 h-8 px-2.5 rounded-[6px] border border-border bg-card text-muted-foreground text-[11.5px]"
           />
-          <Button
-            onPress={() => {
-              const dir = stats().dataDir;
-              if (dir) {
-                Clipboard.writeText(dir);
-                showToast("已复制数据目录路径");
-              }
-            }}
-            style={{
-              height: 32,
-              paddingHorizontal: 11,
-              borderRadius: 6,
-              borderWidth: 1,
-              borderColor: colors().border,
-              backgroundColor: colors().surface,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-            hoverStyle={{ backgroundColor: colors().surfaceHover }}
-          >
-            <Text style={{ fontSize: 12, color: colors().fg }}>复制</Text>
-          </Button>
-          <Button
-            onPress={() => void openDataFolder()}
-            style={{
-              height: 32,
-              paddingHorizontal: 11,
-              borderRadius: 6,
-              borderWidth: 1,
-              borderColor: colors().border,
-              backgroundColor: colors().surface,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 6,
-            }}
-            hoverStyle={{ backgroundColor: colors().surfaceHover }}
-          >
-            <SvgIcon name="folder" size={13} color={() => colors().muted} />
-            <Text style={{ fontSize: 12, color: colors().fg }}>打开目录</Text>
-          </Button>
+          <SettingsAction label="复制" run={() => {
+            const dir = stats().dataDir;
+            if (!dir) return;
+            Clipboard.writeText(dir);
+            app.showToast("已复制数据目录路径");
+          }} />
+          <SettingsAction icon="folder" label="打开目录" run={app.openDataFolder} />
         </View>
       </View>
 
       {/* Storage Breakdown */}
       <View
-        style={{
-          padding: 14,
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: colors().border,
-          backgroundColor: colors().surface,
-          gap: 10,
-        }}
+        class="p-3.5 rounded-[8px] border border-border bg-card gap-2.5"
       >
-        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-          <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors().fg }}>
+        <View class="flex-row justify-between items-center">
+          <Text class="text-[12.5px] font-medium text-foreground">
             空间占用 ({stats().sessionCount} 个会话)
           </Text>
-          <Text style={{ fontSize: 12, color: colors().muted }} class="font-mono">
-            {formatBytes(stats().totalBytes)}
+          <Text class="font-mono text-[12px] text-muted-foreground">
+            {app.formatBytes(stats().totalBytes)}
           </Text>
         </View>
 
         <View
-          style={{
-            height: 8,
-            borderRadius: 999,
-            backgroundColor: colors().surfaceElevated,
-            flexDirection: "row",
-            overflow: "hidden",
-            gap: 2,
-          }}
+          class="h-2 rounded-full bg-popover flex-row overflow-hidden gap-0.5"
         >
-          <View style={{ flex: ratio(stats().audioBytes), backgroundColor: colors().rec }} />
+          <View class="bg-destructive" style={{ flex: ratio(stats().audioBytes) }} />
           <View style={{ flex: ratio(stats().dbBytes), backgroundColor: colors().pending }} />
           <View style={{ flex: ratio(stats().modelBytes), backgroundColor: colors().bookmark }} />
         </View>
 
-        <View style={{ flexDirection: "row", gap: 16, flexWrap: "wrap" }}>
-          <Text style={{ fontSize: 11.5, color: colors().muted }}>
-            音频文件：{formatBytes(stats().audioBytes)}
+        <View class="flex-row gap-4 flex-wrap">
+          <Text class="text-[11.5px] text-muted-foreground">
+            音频文件：{app.formatBytes(stats().audioBytes)}
           </Text>
-          <Text style={{ fontSize: 11.5, color: colors().muted }}>
-            数据库与索引：{formatBytes(stats().dbBytes)}
+          <Text class="text-[11.5px] text-muted-foreground">
+            数据库与索引：{app.formatBytes(stats().dbBytes)}
           </Text>
-          <Text style={{ fontSize: 11.5, color: colors().muted }}>
-            离线模型：{formatBytes(stats().modelBytes)}
+          <Text class="text-[11.5px] text-muted-foreground">
+            离线模型：{app.formatBytes(stats().modelBytes)}
           </Text>
         </View>
 
-        <View style={{ flexDirection: "row", gap: 8, marginTop: 4 }}>
-          <Button
-            testID="rebuild-fts-btn"
-            onPress={() => void rebuildFts()}
-            style={{
-              height: 30,
-              paddingHorizontal: 12,
-              borderRadius: 6,
-              borderWidth: 1,
-              borderColor: colors().border,
-              backgroundColor: colors().surfaceElevated,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-            hoverStyle={{ backgroundColor: colors().surfaceHover }}
-          >
-            <Text style={{ fontSize: 12, color: colors().fg }}>重建全文索引</Text>
-          </Button>
+        <View class="flex-row gap-2 mt-1">
+          <SettingsAction testID="rebuild-fts-btn" label="重建全文索引" run={app.rebuildFts} />
         </View>
       </View>
 
       {/* Shortcut List */}
-      <View style={{ gap: 8 }}>
-        <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors().fgSecondary }}>
+      <View class="gap-2">
+        <Text class="text-[12.5px] font-medium" style={{ color: colors().fgSecondary }}>
           快捷键列表
         </Text>
         <View
-          style={{
-            borderRadius: 8,
-            borderWidth: 1,
-            borderColor: colors().border,
-            backgroundColor: colors().surface,
-            overflow: "hidden",
-          }}
+          class="rounded-[8px] border border-border bg-card overflow-hidden"
         >
           <Each of={SHORTCUTS}>
             {(sc, idx) => (
               <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  paddingHorizontal: 12,
-                  paddingVertical: 9,
-                  borderBottomWidth: idx() < SHORTCUTS.length - 1 ? 1 : 0,
-                  borderColor: colors().border,
-                }}
+                class="flex-row items-center justify-between px-3 py-[9px] border-border"
+                style={{ borderBottomWidth: idx() < SHORTCUTS.length - 1 ? 1 : 0 }}
               >
-                <Text style={{ fontSize: 12.5, color: colors().fgSecondary }}>{sc().label}</Text>
-                <View style={{ flexDirection: "row", gap: 4 }}>
+                <Text class="text-[12.5px]" style={{ color: colors().fgSecondary }}>{sc().label}</Text>
+                <View class="flex-row gap-1">
                   <Each of={sc().keys}>
                     {(k) => (
                       <View
-                        style={{
-                          minWidth: 22,
-                          height: 20,
-                          paddingHorizontal: 6,
-                          borderRadius: 4,
-                          borderWidth: 1,
-                          borderColor: colors().borderStrong,
-                          backgroundColor: colors().surfaceElevated,
-                          alignItems: "center",
-                          justifyContent: "center",
-                        }}
+                        class="min-w-5.5 h-5 px-1.5 rounded-[4px] border bg-popover items-center justify-center"
+                        style={{ borderColor: colors().borderStrong }}
                       >
-                        <Text style={{ fontSize: 11, color: colors().fg }} class="font-mono">
+                        <Text class="font-mono text-[11px] text-foreground">
                           {k()}
                         </Text>
                       </View>
@@ -1201,60 +791,31 @@ function StoragePane() {
 
 export function SettingsView() {
   return (
-    <View testID="settings-view" style={{ flex: 1, flexDirection: "row", overflow: "hidden" }}>
+    <View testID="settings-view" class="flex-1 flex-row overflow-hidden">
       {/* Left 214px Settings Nav */}
       <View
-        style={{
-          width: 214,
-          backgroundColor: colors().surface,
-          borderRightWidth: 1,
-          borderColor: colors().border,
-          padding: 12,
-          gap: 12,
-        }}
+        class="w-53.5 bg-card border-r border-border p-3 gap-3"
       >
         <Button
           testID="settings-back-btn"
-          onPress={() => {
-            if (audioTestActive()) void stopAudioTest();
-            settingsOpen.set(false);
-          }}
-          style={{
-            height: 32,
-            paddingHorizontal: 10,
-            borderRadius: 6,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-          }}
+          onPress={() => app.settingsOpen.set(false)}
+          class="h-8 px-2.5 rounded-[6px] flex-row items-center gap-2"
           hoverStyle={{ backgroundColor: colors().surfaceHover }}
         >
           <SvgIcon name="back" size={14} color={() => colors().muted} />
-          <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors().fg }}>设置</Text>
+          <Text class="text-[13.5px] font-semibold text-foreground">设置</Text>
         </Button>
 
-        <View style={{ gap: 2 }}>
+        <View class="gap-0.5">
           <Each of={NAV_ITEMS}>
             {(item) => {
-              const active = () => settingsTab() === item().id;
+              const active = () => app.settingsTab() === item().id;
               return (
                 <Button
                   testID={`settings-tab-${item().id}`}
-                  onPress={() => {
-                    if (item().id !== "audio" && audioTestActive()) {
-                      void stopAudioTest();
-                    }
-                    settingsTab.set(item().id);
-                  }}
-                  style={{
-                    height: 34,
-                    paddingHorizontal: 10,
-                    borderRadius: 6,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 9,
-                    backgroundColor: active() ? colors().surfaceActive : "transparent",
-                  }}
+                  onPress={() => app.settingsTab.set(item().id)}
+                  class="h-8.5 px-2.5 rounded-[6px] flex-row items-center gap-[9px]"
+                  style={{ backgroundColor: active() ? colors().surfaceActive : "transparent" }}
                   hoverStyle={{
                     backgroundColor: active() ? colors().surfaceActive : colors().surfaceHover,
                   }}
@@ -1265,11 +826,8 @@ export function SettingsView() {
                     color={() => (active() ? colors().fg : colors().muted)}
                   />
                   <Text
-                    style={{
-                      fontSize: 13,
-                      fontWeight: active() ? "500" : "400",
-                      color: active() ? colors().fg : colors().muted,
-                    }}
+                    class="text-[13px]"
+                    style={{ fontWeight: active() ? "500" : "400", color: active() ? colors().fg : colors().muted }}
                   >
                     {item().label}
                   </Text>
@@ -1281,12 +839,12 @@ export function SettingsView() {
       </View>
 
       {/* Right Scrollable Settings Content */}
-      <Scroll style={{ flex: 1, backgroundColor: colors().canvas }}>
-        <View style={{ padding: 28, maxWidth: 680 }}>
-          <If when={settingsTab() === "general"}>{() => <GeneralPane />}</If>
-          <If when={settingsTab() === "audio"}>{() => <AudioPane />}</If>
-          <If when={settingsTab() === "asr"}>{() => <AsrPane />}</If>
-          <If when={settingsTab() === "storage"}>{() => <StoragePane />}</If>
+      <Scroll class="flex-1 bg-primary-foreground">
+        <View class="p-7 max-w-170">
+          <If when={app.settingsTab() === "general"}>{() => <GeneralPane />}</If>
+          <If when={app.settingsTab() === "audio"}>{() => <AudioPane />}</If>
+          <If when={app.settingsTab() === "asr"}>{() => <AsrPane />}</If>
+          <If when={app.settingsTab() === "storage"}>{() => <StoragePane />}</If>
         </View>
       </Scroll>
     </View>

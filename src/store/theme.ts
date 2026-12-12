@@ -1,39 +1,8 @@
 //! Vercel Geist dark/light palette tokens and caption color helpers matching `docs/ui-prototype.html`.
 
-export interface EchoPalette {
-  stageBg: string;
-  canvas: string;
-  surface: string;
-  surfaceElevated: string;
-  surfaceHover: string;
-  surfaceActive: string;
-  border: string;
-  borderStrong: string;
-  fg: string;
-  fgSecondary: string;
-  muted: string;
-  mutedDim: string;
-  rec: string;
-  recSoft: string;
-  recBorder: string;
-  bookmark: string;
-  bookmarkSoft: string;
-  bookmarkBorder: string;
-  pending: string;
-  pendingSoft: string;
-  hudBgRgb: string;
-  hudDefaultOpacity: number;
-  hudBgSolid: string;
-  waveIdle: string;
-  wavePlayed: string;
-  waveHover: string;
-  markBg: string;
-  markFg: string;
-  ok: string;
-}
+export type EchoPalette = typeof DARK_PALETTE;
 
-const DARK_PALETTE: EchoPalette = {
-  stageBg: "#050507",
+const DARK_PALETTE = {
   canvas: "#0a0a0a",
   surface: "#111111",
   surfaceElevated: "#141416",
@@ -65,7 +34,6 @@ const DARK_PALETTE: EchoPalette = {
 };
 
 const LIGHT_PALETTE: EchoPalette = {
-  stageBg: "#ececef",
   canvas: "#fafafa",
   surface: "#ffffff",
   surfaceElevated: "#ffffff",

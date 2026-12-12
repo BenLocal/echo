@@ -1,18 +1,11 @@
 import { Scroll, Text, View } from "nsh";
 import { Button, Dialog } from "nsh/base";
-import {
-  colors,
-  copyExportContent,
-  exportFormat,
-  exportOpen,
-  exportPreview,
-  refreshExportPreview,
-  saveExportWithDialog,
-  type ExportFormat,
-} from "../store/app";
+import * as app from "../store/app";
 import { SvgIcon } from "./Icons";
 
-const FORMAT_TABS: readonly { id: ExportFormat; label: string }[] = [
+const { colors } = app;
+
+const FORMAT_TABS: readonly { id: app.ExportFormat; label: string }[] = [
   { id: "md", label: "MD" },
   { id: "srt", label: "SRT" },
   { id: "txt", label: "TXT" },
@@ -22,48 +15,27 @@ export function ExportModal() {
   return (
     <Dialog
       testID="export-modal"
-      open={exportOpen()}
-      onOpenChange={({ open }) => exportOpen.set(open)}
+      open={app.exportOpen()}
+      onOpenChange={({ open }) => app.exportOpen.set(open)}
       closeOnEscape
       closeOnBackdropPress
       backdropStyle={{ backgroundColor: "rgba(0, 0, 0, 0.56)" }}
-      style={{
-        width: 560,
-        maxWidth: "92%",
-        backgroundColor: colors().surfaceElevated,
-        borderWidth: 1,
-        borderColor: colors().border,
-        borderRadius: 10,
-        overflow: "hidden",
-      }}
+      class="w-140 bg-popover border border-border rounded-[10px] overflow-hidden"
+      style={{ maxWidth: "92%" }}
     >
       <View>
         {/* Header */}
         <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            paddingHorizontal: 16,
-            paddingVertical: 11,
-            borderBottomWidth: 1,
-            borderColor: colors().border,
-          }}
+          class="flex-row items-center justify-between px-4 py-[11px] border-b border-border"
         >
-          <Text style={{ fontSize: 13, fontWeight: "600", color: colors().fg }}>
+          <Text class="text-[13px] font-semibold text-foreground">
             导出字幕
           </Text>
           <Button
             testID="close-export-btn"
             accessibilityLabel="关闭导出窗口"
-            onPress={() => exportOpen.set(false)}
-            style={{
-              width: 24,
-              height: 24,
-              borderRadius: 6,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
+            onPress={() => app.exportOpen.set(false)}
+            class="w-6 h-6 rounded-[6px] items-center justify-center"
             hoverStyle={{ backgroundColor: colors().surfaceHover }}
           >
             <SvgIcon name="close" size={14} color={() => colors().muted} />
@@ -72,39 +44,24 @@ export function ExportModal() {
 
         {/* Format Tabs */}
         <View
-          style={{
-            flexDirection: "row",
-            gap: 4,
-            paddingHorizontal: 16,
-            paddingTop: 8,
-            borderBottomWidth: 1,
-            borderColor: colors().border,
-          }}
+          class="flex-row gap-1 px-4 pt-2 border-b border-border"
         >
           <Each of={FORMAT_TABS}>
             {(tab) => {
-              const isActive = () => exportFormat() === tab().id;
+              const isActive = () => app.exportFormat() === tab().id;
               return (
                 <Button
                   testID={`export-tab-${tab().id}`}
                   onPress={() => {
-                    exportFormat.set(tab().id);
-                    void refreshExportPreview();
+                    app.exportFormat.set(tab().id);
+                    void app.refreshExportPreview();
                   }}
-                  style={{
-                    paddingHorizontal: 12,
-                    paddingTop: 6,
-                    paddingBottom: 8,
-                    borderBottomWidth: 2,
-                    borderColor: isActive() ? colors().fg : "transparent",
-                  }}
+                  class="px-3 pt-1.5 pb-2"
+                  style={{ borderBottomWidth: 2, borderColor: isActive() ? colors().fg : "transparent" }}
                 >
                   <Text
-                    style={{
-                      fontSize: 12,
-                      fontWeight: isActive() ? "500" : "400",
-                      color: isActive() ? colors().fg : colors().muted,
-                    }}
+                    class="text-[12px]"
+                    style={{ fontWeight: isActive() ? "500" : "400", color: isActive() ? colors().fg : colors().muted }}
                   >
                     {tab().label}
                   </Text>
@@ -115,28 +72,18 @@ export function ExportModal() {
         </View>
 
         {/* Preview Body */}
-        <View style={{ padding: 16 }}>
+        <View class="p-4">
           <Scroll
-            style={{
-              height: 240,
-              backgroundColor: colors().canvas,
-              borderWidth: 1,
-              borderColor: colors().border,
-              borderRadius: 6,
-            }}
+            class="h-60 bg-primary-foreground border border-border rounded-[6px]"
             contentStyle={{ padding: 12 }}
           >
             <View selectable>
               <Text
                 testID="export-preview-text"
-                class="font-mono"
-                style={{
-                  fontSize: 11.5,
-                  lineHeight: 18,
-                  color: colors().fgSecondary,
-                }}
+                class="font-mono text-[11.5px] leading-[18px]"
+                style={{ color: colors().fgSecondary }}
               >
-                {exportPreview().content}
+                {app.exportPreview().content}
               </Text>
             </View>
           </Scroll>
@@ -144,65 +91,36 @@ export function ExportModal() {
 
         {/* Footer */}
         <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            paddingHorizontal: 16,
-            paddingVertical: 10,
-            borderTopWidth: 1,
-            borderColor: colors().border,
-          }}
+          class="flex-row items-center justify-between px-4 py-2.5 border-t border-border"
         >
           <Text
             testID="export-stats"
-            class="tabular-nums font-mono"
-            style={{ fontSize: 11, color: colors().muted }}
+            class="tabular-nums font-mono text-[11px] text-muted-foreground"
           >
-            {`${exportPreview().segmentCount} 句 / ${exportPreview().charCount} 字`}
+            {`${app.exportPreview().segmentCount} 句 / ${app.exportPreview().charCount} 字`}
           </Text>
 
-          <View style={{ flexDirection: "row", gap: 8 }}>
+          <View class="flex-row gap-2">
             <Button
               testID="copy-export-btn"
-              onPress={() => void copyExportContent()}
-              style={{
-                height: 26,
-                paddingHorizontal: 10,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: colors().border,
-                backgroundColor: colors().surface,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 6,
-              }}
+              onPress={() => void app.copyExportContent()}
+              class="h-6.5 px-2.5 rounded-[6px] border border-border bg-card flex-row items-center gap-1.5"
               hoverStyle={{ backgroundColor: colors().surfaceHover }}
             >
               <SvgIcon name="copy" size={12} color={() => colors().fg} />
-              <Text style={{ fontSize: 11, fontWeight: "500", color: colors().fg }}>
+              <Text class="text-[11px] font-medium text-foreground">
                 复制
               </Text>
             </Button>
 
             <Button
               testID="download-export-btn"
-              onPress={() => void saveExportWithDialog()}
-              style={{
-                height: 26,
-                paddingHorizontal: 10,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: colors().fg,
-                backgroundColor: colors().fg,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 6,
-              }}
+              onPress={() => void app.saveExportWithDialog()}
+              class="h-6.5 px-2.5 rounded-[6px] border border-foreground bg-foreground flex-row items-center gap-1.5"
               activeStyle={{ opacity: 0.85 }}
             >
               <SvgIcon name="download" size={12} color={() => colors().canvas} />
-              <Text style={{ fontSize: 11, fontWeight: "500", color: colors().canvas }}>
+              <Text class="text-[11px] font-medium text-primary-foreground">
                 导出文件
               </Text>
             </Button>
