@@ -7,9 +7,9 @@
 //! early via token timestamps (`early_commit` + `0.5s` left context overlap),
 //! and splits finalized segments into clean timestamped sentences.
 
-use std::collections::HashMap;
+use super::{ModelCache, cached};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use sherpa_onnx::{
@@ -18,7 +18,7 @@ use sherpa_onnx::{
 use uuid::Uuid;
 
 use crate::asr::{AsrEngine, AsrOutput, AsrSink};
-use crate::audio::resampler::TARGET_SAMPLE_RATE;
+use crate::audio::frames::{TARGET_SAMPLE_RATE, samples_to_ms};
 
 /// Canonical 16 kHz sample rate expected by SenseVoice and Silero VAD.
 pub const SAMPLE_RATE: i32 = TARGET_SAMPLE_RATE as i32;
@@ -46,39 +46,33 @@ pub struct SenseVoiceAssets {
     pub silero_vad: PathBuf,
 }
 
-fn recognizer_cache() -> &'static Mutex<HashMap<SenseVoiceAssets, Arc<OfflineRecognizer>>> {
-    static CACHE: OnceLock<Mutex<HashMap<SenseVoiceAssets, Arc<OfflineRecognizer>>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 fn load_cached_recognizer(assets: &SenseVoiceAssets) -> Result<Arc<OfflineRecognizer>> {
-    {
-        let cache = recognizer_cache().lock().unwrap();
-        if let Some(existing) = cache.get(assets) {
-            return Ok(existing.clone());
-        }
-    }
+    static CACHE: ModelCache<SenseVoiceAssets, OfflineRecognizer> = Mutex::new(None);
+    cached(&CACHE, assets.clone(), || {
+        let mut cfg = OfflineRecognizerConfig::default();
+        cfg.model_config.sense_voice.model = Some(assets.model.to_string_lossy().into_owned());
+        cfg.model_config.sense_voice.language = Some("auto".to_owned());
+        cfg.model_config.sense_voice.use_itn = true;
+        cfg.model_config.tokens = Some(assets.tokens.to_string_lossy().into_owned());
+        // Four threads reduce revision lag on Apple Silicon. Going beyond
+        // four slowed the same input down and roughly doubled CPU time.
+        cfg.model_config.num_threads = if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8)
+        {
+            4
+        } else {
+            2
+        };
+        cfg.model_config.provider = Some("cpu".to_owned());
+        cfg.model_config.debug = false;
 
-    let mut cfg = OfflineRecognizerConfig::default();
-    cfg.model_config.sense_voice.model = Some(assets.model.to_string_lossy().into_owned());
-    cfg.model_config.sense_voice.language = Some("auto".to_owned());
-    cfg.model_config.sense_voice.use_itn = true;
-    cfg.model_config.tokens = Some(assets.tokens.to_string_lossy().into_owned());
-    cfg.model_config.num_threads = 2;
-    cfg.model_config.provider = Some("cpu".to_owned());
-    cfg.model_config.debug = false;
-
-    let created = Arc::new(OfflineRecognizer::create(&cfg).with_context(|| {
-        format!(
-            "failed to create SenseVoice OfflineRecognizer from {}",
-            assets.model.display()
-        )
-    })?);
-
-    let mut cache = recognizer_cache().lock().unwrap();
-    let entry = cache.entry(assets.clone()).or_insert_with(|| created);
-    Ok(entry.clone())
+        OfflineRecognizer::create(&cfg).with_context(|| {
+            format!(
+                "failed to create SenseVoice OfflineRecognizer from {}",
+                assets.model.display()
+            )
+        })
+    })
 }
 
 fn build_vad(assets: &SenseVoiceAssets, vad_silence_ms: u32) -> Result<VoiceActivityDetector> {
@@ -113,7 +107,7 @@ pub struct SenseVoiceStreamingEngine {
     committed_until: u64,
     last_candidate: Option<String>,
     partial_sent: bool,
-    preroll: Vec<f32>,
+    preroll: std::collections::VecDeque<f32>,
     current_utterance_id: String,
 }
 
@@ -161,7 +155,7 @@ impl SenseVoiceStreamingEngine {
             committed_until: 0,
             last_candidate: None,
             partial_sent: false,
-            preroll: Vec::new(),
+            preroll: std::collections::VecDeque::with_capacity(PREROLL_SAMPLES + VAD_WINDOW_SIZE),
             current_utterance_id: Uuid::new_v4().to_string(),
         })
     }
@@ -175,19 +169,25 @@ impl SenseVoiceStreamingEngine {
         });
     }
 
-    fn emit_final_sentence(
-        &mut self,
-        utterance_id: String,
-        text: String,
-        start_ms: i64,
-        end_ms: i64,
-    ) {
-        (self.sink)(AsrOutput::Final {
-            utterance_id,
+    fn emit_sentences(&mut self, text: &str, start: i64, end: i64) -> bool {
+        let sentences = split_sentences(text, start, end);
+        let emitted = !sentences.is_empty();
+        for TimedSentence {
             text,
             start_ms,
-            end_ms: end_ms.max(start_ms + 50),
-        });
+            end_ms,
+        } in sentences
+        {
+            let utterance_id =
+                std::mem::replace(&mut self.current_utterance_id, Uuid::new_v4().to_string());
+            (self.sink)(AsrOutput::Final {
+                utterance_id,
+                text,
+                start_ms,
+                end_ms,
+            });
+        }
+        emitted
     }
 
     fn partial(&mut self) {
@@ -249,23 +249,7 @@ impl SenseVoiceStreamingEngine {
         let start_sample = self.buf_start.max(self.committed_until);
         self.cut_buffer(cut);
         let start_ms = samples_to_ms(start_sample);
-        let end_ms = samples_to_ms(self.committed_until).max(start_ms + 50);
-
-        let sentences = split_sentences(&commit.text, start_ms, end_ms);
-        if sentences.is_empty() {
-            let uid = std::mem::replace(&mut self.current_utterance_id, Uuid::new_v4().to_string());
-            self.emit_final_sentence(uid, commit.text, start_ms, end_ms);
-        } else {
-            for (idx, sent) in sentences.into_iter().enumerate() {
-                let uid = if idx == 0 {
-                    std::mem::replace(&mut self.current_utterance_id, Uuid::new_v4().to_string())
-                } else {
-                    Uuid::new_v4().to_string()
-                };
-                self.emit_final_sentence(uid, sent.text, sent.start_ms, sent.end_ms);
-            }
-        }
-
+        self.emit_sentences(&commit.text, start_ms, samples_to_ms(self.committed_until));
         self.last_candidate = None;
         self.partial_sent = false;
     }
@@ -306,28 +290,9 @@ impl SenseVoiceStreamingEngine {
                 let mut emitted = false;
 
                 for piece in pieces {
-                    let piece_start_ms = at_ms(piece.start);
-                    let piece_end_ms = at_ms(piece.end).max(piece_start_ms + 50);
-                    let sentences = split_sentences(&piece.text, piece_start_ms, piece_end_ms);
-                    if sentences.is_empty() {
-                        let uid = std::mem::replace(
-                            &mut self.current_utterance_id,
-                            Uuid::new_v4().to_string(),
-                        );
-                        self.emit_final_sentence(uid, piece.text, piece_start_ms, piece_end_ms);
-                        emitted = true;
-                    } else {
-                        for sent in sentences {
-                            let uid = std::mem::replace(
-                                &mut self.current_utterance_id,
-                                Uuid::new_v4().to_string(),
-                            );
-                            self.emit_final_sentence(uid, sent.text, sent.start_ms, sent.end_ms);
-                            emitted = true;
-                        }
-                    }
+                    emitted |=
+                        self.emit_sentences(&piece.text, at_ms(piece.start), at_ms(piece.end));
                 }
-
                 // Clear any lingering blue interim line if trailing audio produced no words.
                 if !emitted && self.partial_sent {
                     let uid = std::mem::replace(
@@ -423,36 +388,33 @@ impl SenseVoiceStreamingEngine {
 }
 
 impl AsrEngine for SenseVoiceStreamingEngine {
-    fn start(&mut self, _sample_rate: u32) -> Result<()> {
-        Ok(())
-    }
-
     fn push_pcm(&mut self, pcm_16k_mono: &[f32]) -> Result<()> {
         if pcm_16k_mono.is_empty() {
             return Ok(());
         }
-        self.pending.extend_from_slice(pcm_16k_mono);
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.extend_from_slice(pcm_16k_mono);
+        let (windows, tail) = pending.as_chunks::<VAD_WINDOW_SIZE>();
         let mut need_partial = false;
 
-        while self.pending.len() >= VAD_WINDOW_SIZE {
-            let window: Vec<f32> = self.pending.drain(..VAD_WINDOW_SIZE).collect();
+        for window in windows {
             let window_start = self.vad_samples;
-            self.vad.accept_waveform(&window);
+            self.vad.accept_waveform(window);
             self.vad_samples += window.len() as u64;
 
             if self.vad.detected() {
                 if self.speech_buf.is_empty() {
                     self.buf_start = window_start.saturating_sub(self.preroll.len() as u64);
-                    self.speech_buf.extend_from_slice(&self.preroll);
+                    self.speech_buf.extend(&self.preroll);
                 }
-                self.speech_buf.extend_from_slice(&window);
+                self.speech_buf.extend_from_slice(window);
                 self.since_partial += window.len();
                 if self.since_partial >= PARTIAL_INTERVAL_SAMPLES {
                     need_partial = true;
                 }
             }
 
-            self.preroll.extend_from_slice(&window);
+            self.preroll.extend(window);
             let excess = self.preroll.len().saturating_sub(PREROLL_SAMPLES);
             if excess > 0 {
                 self.preroll.drain(..excess);
@@ -463,6 +425,10 @@ impl AsrEngine for SenseVoiceStreamingEngine {
                 self.drain_segments();
             }
         }
+
+        let consumed = pending.len() - tail.len();
+        pending.drain(..consumed);
+        self.pending = pending;
 
         if need_partial && self.vad.detected() && !self.speech_buf.is_empty() {
             self.partial();
@@ -484,10 +450,6 @@ impl AsrEngine for SenseVoiceStreamingEngine {
     }
 }
 
-fn samples_to_ms(samples: u64) -> i64 {
-    ((samples * 1000) / (TARGET_SAMPLE_RATE as u64)) as i64
-}
-
 fn is_sentence_end(token: &str) -> bool {
     matches!(
         token.trim(),
@@ -506,40 +468,10 @@ pub(crate) fn stable_prefix(tokens: &[String], timestamps: &[f32]) -> Option<Com
     let end = (0..tokens.len() - 1)
         .rev()
         .find(|&i| is_sentence_end(&tokens[i]) && !is_sentence_end(&tokens[i + 1]))?;
-    let text = join_tokens(&tokens[..=end]);
-    if text.chars().all(|c| is_punct(c) || c.is_whitespace()) {
-        return None;
-    }
-    let next = timestamps[end + 1];
-    let cut_secs = (next - CUT_MARGIN_SECS).max(timestamps[end]).max(0.0);
-    Some(Commit { text, cut_secs })
+    prefix_commit(tokens, timestamps, end)
 }
 
-pub(crate) fn forced_cut(tokens: &[String], timestamps: &[f32], min_secs: f32) -> Option<Commit> {
-    if tokens.len() < 2 || timestamps.len() != tokens.len() {
-        return None;
-    }
-    let is_mark = |t: &str| t.trim().chars().all(is_punct);
-    let boundaries: Vec<usize> = (0..tokens.len() - 1)
-        .filter(|&i| timestamps[i + 1] >= min_secs && !is_mark(&tokens[i + 1]))
-        .collect();
-    let gap = |i: usize| timestamps[i + 1] - timestamps[i];
-    let end = boundaries
-        .iter()
-        .rev()
-        .copied()
-        .find(|&i| is_sentence_end(&tokens[i]))
-        .or_else(|| {
-            boundaries
-                .iter()
-                .copied()
-                .max_by(|&a, &b| gap(a).total_cmp(&gap(b)))
-        })
-        .or_else(|| {
-            (0..tokens.len() - 1)
-                .rev()
-                .find(|&i| !is_mark(&tokens[i + 1]))
-        })?;
+fn prefix_commit(tokens: &[String], timestamps: &[f32], end: usize) -> Option<Commit> {
     let text = join_tokens(&tokens[..=end]);
     if text.chars().all(|c| is_punct(c) || c.is_whitespace()) {
         return None;
@@ -548,6 +480,22 @@ pub(crate) fn forced_cut(tokens: &[String], timestamps: &[f32], min_secs: f32) -
         .max(timestamps[end])
         .max(0.0);
     Some(Commit { text, cut_secs })
+}
+
+pub(crate) fn forced_cut(tokens: &[String], timestamps: &[f32], min_secs: f32) -> Option<Commit> {
+    if tokens.len() < 2 || timestamps.len() != tokens.len() {
+        return None;
+    }
+    let is_mark = |t: &str| t.trim().chars().all(is_punct);
+    let mut starts = (0..tokens.len() - 1).filter(|&i| !is_mark(&tokens[i + 1]));
+    let eligible = starts.clone().filter(|&i| timestamps[i + 1] >= min_secs);
+    let gap = |i: usize| timestamps[i + 1] - timestamps[i];
+    let end = eligible
+        .clone()
+        .rfind(|&i| is_sentence_end(&tokens[i]))
+        .or_else(|| eligible.max_by(|&a, &b| gap(a).total_cmp(&gap(b))))
+        .or_else(|| starts.next_back())?;
+    prefix_commit(tokens, timestamps, end)
 }
 
 pub(crate) fn drop_context(decoded: Decoded, context_secs: f32) -> Option<Decoded> {
@@ -572,87 +520,52 @@ pub(crate) fn drop_context(decoded: Decoded, context_secs: f32) -> Option<Decode
 
 /// Splits finalized SenseVoice output into sentence rows proportional to character counts.
 pub fn split_sentences(text: &str, start_ms: i64, end_ms: i64) -> Vec<TimedSentence> {
-    let mut parts: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        cur.push(c);
-        let ends = match c {
-            '。' | '！' | '？' | '!' | '?' | '…' => true,
-            '.' => chars.peek().is_none_or(|n| n.is_whitespace()),
-            _ => false,
-        };
-        let next_ends = chars
-            .peek()
-            .is_some_and(|n| matches!(n, '。' | '！' | '？' | '!' | '?' | '…'));
-        if ends && !next_ends {
-            parts.push(std::mem::take(&mut cur));
+    let terminal = |c: char| "。！？!?…".contains(c);
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, c)| c);
+        if (terminal(c) && !next.is_some_and(terminal))
+            || (c == '.' && next.is_none_or(char::is_whitespace))
+        {
+            let end = idx + c.len_utf8();
+            parts.push(text[start..end].trim());
+            start = end;
         }
     }
-    parts.push(cur);
-    parts.retain(|p| !p.trim().is_empty());
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
     if parts.is_empty() {
         return Vec::new();
     }
 
-    let duration_ms = (end_ms - start_ms).max(100) as f64;
-    let weight = |p: &str| p.chars().filter(|c| !c.is_whitespace()).count().max(1) as f64;
-    let total: f64 = parts.iter().map(|p| weight(p)).sum();
-
-    let count = parts.len();
-    let mut at = start_ms as f64;
-    let mut out = Vec::with_capacity(count);
+    // Clip the weighted endpoint to leave room for all remaining sentences.
+    // For very short utterances, even 50ms per sentence may not fit.
+    let weight = |p: &str| p.chars().filter(|c| !c.is_whitespace()).count() as i128;
+    let total: i128 = parts.iter().map(|p| weight(p)).sum();
+    let count = parts.len() as i128;
+    let duration = (i128::from(end_ms) - i128::from(start_ms)).max(0);
+    let minimum = 50.min(duration / count);
+    let (mut prefix, mut at) = (0, 0);
+    let mut out = Vec::with_capacity(parts.len());
     for (idx, p) in parts.into_iter().enumerate() {
-        let seg_start = at.round() as i64;
-        let seg_end = if idx + 1 == count {
-            end_ms.max(seg_start + 50)
-        } else {
-            at += duration_ms * weight(&p) / total;
-            (at.round() as i64).max(seg_start + 50)
-        };
+        prefix += weight(p);
+        let desired = (duration * prefix + total / 2) / total;
+        let remaining = count - idx as i128 - 1;
+        let end = desired.clamp(at + minimum, duration - remaining * minimum);
         out.push(TimedSentence {
-            text: p.trim().to_owned(),
-            start_ms: seg_start,
-            end_ms: seg_end,
+            text: p.to_owned(),
+            start_ms: (i128::from(start_ms) + at) as i64,
+            end_ms: (i128::from(start_ms) + end) as i64,
         });
+        at = end;
     }
     out
 }
 
 fn is_punct(c: char) -> bool {
-    matches!(
-        c,
-        ',' | '.'
-            | '!'
-            | '?'
-            | ';'
-            | ':'
-            | '，'
-            | '。'
-            | '！'
-            | '？'
-            | '、'
-            | '；'
-            | '：'
-            | '…'
-            | '—'
-            | '～'
-            | '·'
-            | '「'
-            | '」'
-            | '『'
-            | '』'
-            | '（'
-            | '）'
-            | '《'
-            | '》'
-            | '【'
-            | '】'
-            | '〈'
-            | '〉'
-            | '\u{201C}'
-            | '\u{201D}'
-            | '\u{2018}'
-            | '\u{2019}'
-    )
+    ",.!?;:，。！？、；：…—～·「」『』（）《》【】〈〉“”‘’".contains(c)
 }

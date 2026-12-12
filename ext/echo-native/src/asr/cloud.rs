@@ -1,20 +1,21 @@
 //! Cloud streaming WebSocket ASR clients.
 
+use super::{queue, worker::Worker};
+use std::net::TcpStream;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Sender};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use echo_asr_provider::{AudioInput, CloudAsrProvider, CloudAsrSession, CloudSettings, Subtitle};
 use serde_json::Value;
-use tungstenite::Message;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::http::HeaderValue;
+use tungstenite::{Message, stream::MaybeTlsStream};
 use uuid::Uuid;
 
 use crate::asr::{AsrEngine, AsrOutput, AsrSink};
 use crate::audio::resampler::f32_to_i16;
+use crate::audio::writer::pcm_bytes;
 use crate::types::CloudTestResultDto;
 
 pub(crate) fn optional_cloud_provider() -> Option<&'static str> {
@@ -48,11 +49,6 @@ fn configure_provider(
     provider.configure(&settings, sample_rate)
 }
 
-enum WsCommand {
-    Pcm(Vec<u8>),
-    Finish,
-}
-
 /// Streaming cloud WebSocket ASR engine.
 pub struct CloudWsAsrEngine {
     provider: String,
@@ -61,8 +57,7 @@ pub struct CloudWsAsrEngine {
     api_secret: String,
     sink: AsrSink,
     warn: Arc<dyn Fn(String) + Send + Sync>,
-    tx: Option<Sender<WsCommand>>,
-    worker: Option<JoinHandle<()>>,
+    worker: Worker<u8>,
 }
 
 impl CloudWsAsrEngine {
@@ -82,8 +77,7 @@ impl CloudWsAsrEngine {
             api_secret,
             sink,
             warn,
-            tx: None,
-            worker: None,
+            worker: Worker::default(),
         }
     }
 }
@@ -108,90 +102,104 @@ impl AsrEngine for CloudWsAsrEngine {
         let sink = self.sink.clone();
         let warn = self.warn.clone();
 
-        let (tx, rx) = mpsc::channel::<WsCommand>();
-        self.tx = Some(tx);
-
-        let handle = thread::Builder::new()
-            .name("echo-cloud-asr".to_owned())
-            .spawn(move || {
-                let result = match optional_session {
-                    Some(session) => run_optional_provider(session, rx, &sink),
-                    None => run_ws_loop(&provider, &endpoint, &api_key, sample_rate, rx, &sink),
-                };
-                if let Err(err) = result {
-                    log::warn!("cloud ASR session ended with error: {err}");
-                    if optional.is_some() {
-                        warn(format!("{provider}失败：{err}"));
-                    }
+        self.worker.start("echo-cloud-asr", move |rx| {
+            let result = match optional_session {
+                Some(session) => run_optional_provider(session, rx, &sink),
+                None => run_ws_loop(&provider, &endpoint, &api_key, sample_rate, rx, &sink),
+            };
+            if let Err(err) = result {
+                log::warn!("cloud ASR session ended with error: {err}");
+                if optional.is_some() {
+                    warn(format!("{provider}失败：{err}"));
+                } else {
+                    warn(format!("{provider} 转写连接已中断，请检查服务配置和网络"));
                 }
-            })?;
-        self.worker = Some(handle);
-        Ok(())
+            }
+            Ok(())
+        })
     }
 
     fn push_pcm(&mut self, pcm_16k_mono: &[f32]) -> Result<()> {
-        let Some(tx) = &self.tx else {
-            return Ok(());
-        };
-        let mut i16_buf = Vec::with_capacity(pcm_16k_mono.len());
-        f32_to_i16(pcm_16k_mono, &mut i16_buf);
-        let bytes: Vec<u8> = i16_buf.iter().flat_map(|&s| s.to_le_bytes()).collect();
-        let _ = tx.send(WsCommand::Pcm(bytes));
-        Ok(())
+        let mut pcm = Vec::with_capacity(pcm_16k_mono.len());
+        f32_to_i16(pcm_16k_mono, &mut pcm);
+        self.push_recorded(Vec::new(), &pcm)
+    }
+
+    fn push_recorded(&mut self, _samples: Vec<f32>, pcm: &[i16]) -> Result<()> {
+        // A disconnected reader reports its own provider-specific warning.
+        match self.worker.send(&pcm_bytes(pcm)) {
+            Err(err) if err.kind() != std::io::ErrorKind::BrokenPipe => Err(err.into()),
+            _ => Ok(()),
+        }
     }
 
     fn finish(&mut self) -> Result<()> {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(WsCommand::Finish);
-        }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-        Ok(())
+        self.worker.finish()
     }
 }
 
-impl Drop for CloudWsAsrEngine {
-    fn drop(&mut self) {
-        let _ = self.finish();
-    }
+fn next_audio(rx: &mut queue::Receiver<u8>) -> std::io::Result<AudioInput> {
+    // Limit a message to 100 ms of mono 16 kHz signed little-endian PCM.
+    let mut bytes = Vec::new();
+    Ok(if !rx.read(&mut bytes, 3200, false)? {
+        AudioInput::Finish
+    } else if bytes.is_empty() {
+        AudioInput::Pending
+    } else {
+        AudioInput::Pcm(bytes)
+    })
 }
 
 fn run_optional_provider(
     session: Box<dyn CloudAsrSession>,
-    rx: mpsc::Receiver<WsCommand>,
+    mut rx: queue::Receiver<u8>,
     sink: &AsrSink,
 ) -> Result<()> {
+    // The plugin's callback cannot propagate I/O errors. End input, let the
+    // plugin flush the accepted prefix, then surface the first read failure.
+    let mut failure = None;
     session.run(
-        &mut || match rx.try_recv() {
-            Ok(WsCommand::Pcm(pcm)) => AudioInput::Pcm(pcm),
-            Ok(WsCommand::Finish) | Err(mpsc::TryRecvError::Disconnected) => AudioInput::Finish,
-            Err(mpsc::TryRecvError::Empty) => AudioInput::Pending,
+        &mut || {
+            if failure.is_some() {
+                return AudioInput::Finish;
+            }
+            next_audio(&mut rx).unwrap_or_else(|err| {
+                failure = Some(err);
+                AudioInput::Finish
+            })
         },
-        &mut |Subtitle {
-                  utterance_id,
-                  text,
-                  start_ms,
-                  end_ms,
-                  is_final,
-              }| {
-            sink(if is_final {
-                AsrOutput::Final {
-                    utterance_id,
-                    text,
-                    start_ms,
-                    end_ms,
-                }
-            } else {
-                AsrOutput::Interim {
-                    utterance_id,
-                    text,
-                    start_ms,
-                    end_ms,
-                }
-            });
-        },
-    )
+        &mut |line| sink(line.into()),
+    )?;
+    failure.map_or(Ok(()), |err| Err(err.into()))
+}
+
+impl From<Subtitle> for AsrOutput {
+    fn from(line: Subtitle) -> Self {
+        let Subtitle {
+            utterance_id,
+            text,
+            start_ms,
+            end_ms,
+            is_final,
+        } = line;
+        let start_ms = start_ms.max(0);
+        let end_ms = end_ms.max(start_ms);
+        if is_final {
+            Self::Final {
+                utterance_id,
+                text,
+                start_ms,
+                end_ms,
+            }
+        } else {
+            Self::Interim {
+                utterance_id,
+                text,
+                start_ms,
+                end_ms,
+            }
+        }
+    }
 }
 
 fn normalize_endpoint(provider: &str, endpoint: &str, sample_rate: u32) -> String {
@@ -211,26 +219,63 @@ fn normalize_endpoint(provider: &str, endpoint: &str, sample_rate: u32) -> Strin
     }
 }
 
-fn build_ws_request(
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+// Configure the transport before the HTTP upgrade. A peer can accept TCP and
+// never complete the handshake, while recording stop waits for this thread.
+fn open_socket(
     provider: &str,
     endpoint: &str,
-    api_key: &str,
-) -> Result<tungstenite::http::Request<()>> {
-    let mut req = endpoint
-        .into_client_request()
-        .with_context(|| format!("invalid WebSocket endpoint URL: {endpoint}"))?;
-    let trimmed_key = api_key.trim();
-    if !trimmed_key.is_empty() {
-        let auth = if provider.to_ascii_lowercase().contains("deepgram") {
-            format!("Token {trimmed_key}")
-        } else {
-            format!("Bearer {trimmed_key}")
-        };
-        if let Ok(val) = HeaderValue::from_str(&auth) {
-            req.headers_mut().insert("Authorization", val);
+    mut key: &str,
+    timeout: Duration,
+) -> Result<tungstenite::WebSocket<MaybeTlsStream<TcpStream>>> {
+    let mut url = url::Url::parse(endpoint).context("URL 格式无效")?;
+    let mut redirects = 0;
+    loop {
+        ensure!(
+            matches!(url.scheme(), "ws" | "wss"),
+            "WebSocket 地址必须以 ws:// 或 wss:// 开头"
+        );
+        let mut req = url.as_str().into_client_request()?;
+        if !key.trim().is_empty() {
+            let scheme = if provider.to_ascii_lowercase().contains("deepgram") {
+                "Token"
+            } else {
+                "Bearer"
+            };
+            req.headers_mut().insert(
+                "Authorization",
+                HeaderValue::from_str(&format!("{scheme} {}", key.trim()))?,
+            );
+        }
+        let stream = url
+            .socket_addrs(|| None)?
+            .iter()
+            .find_map(|addr| TcpStream::connect_timeout(addr, timeout).ok())
+            .context("无法连接转写服务")?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        match tungstenite::client_tls(req, stream) {
+            Ok((socket, _)) => return Ok(socket),
+            Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(reply)))
+                if reply.status().is_redirection() && redirects < 3 =>
+            {
+                redirects += 1;
+                let location = reply.headers().get("location").context("缺少重定向地址")?;
+                let next = url.join(location.to_str()?)?;
+                ensure!(
+                    url.scheme() != "wss" || next.scheme() == "wss",
+                    "拒绝不安全的重定向"
+                );
+                if url.origin() != next.origin() {
+                    key = "";
+                }
+                url = next;
+            }
+            Err(err) => bail!("WebSocket 握手失败：{err}"),
         }
     }
-    Ok(req)
 }
 
 fn run_ws_loop(
@@ -238,13 +283,10 @@ fn run_ws_loop(
     endpoint: &str,
     api_key: &str,
     sample_rate: u32,
-    rx: mpsc::Receiver<WsCommand>,
+    mut rx: queue::Receiver<u8>,
     sink: &AsrSink,
 ) -> Result<()> {
-    let req = build_ws_request(provider, endpoint, api_key)?;
-    let (mut socket, _) = tungstenite::connect(req)
-        .with_context(|| format!("failed to connect WebSocket to {endpoint}"))?;
-
+    let mut socket = open_socket(provider, endpoint, api_key, CONNECT_TIMEOUT)?;
     let is_deepgram = provider.to_ascii_lowercase().contains("deepgram");
     let task_id = Uuid::new_v4().to_string();
 
@@ -270,64 +312,80 @@ fn run_ws_loop(
         socket.send(Message::Text(start_msg.to_string().into()))?;
     }
 
-    if let tungstenite::stream::MaybeTlsStream::Plain(s) = socket.get_ref() {
-        let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
-    } else if let tungstenite::stream::MaybeTlsStream::NativeTls(s) = socket.get_ref() {
-        let _ = s
-            .get_ref()
-            .set_read_timeout(Some(Duration::from_millis(20)));
-    }
-
+    let transport = match socket.get_ref() {
+        MaybeTlsStream::Plain(s) => s,
+        MaybeTlsStream::NativeTls(s) => s.get_ref(),
+        _ => bail!("unknown WebSocket transport"),
+    };
+    transport.set_read_timeout(Some(Duration::from_millis(20)))?;
+    transport.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let mut close_by = None;
     let mut utterance_id = Uuid::new_v4().to_string();
     let mut active_start_ms: i64 = 0;
     let mut sent_samples: u64 = 0;
 
     loop {
-        while let Ok(cmd) = rx.try_recv() {
-            match cmd {
-                WsCommand::Pcm(bytes) => {
+        // Closing the audio sender marks end of input. The server may still
+        // have one or more final hypotheses to send before closing the socket.
+        if close_by.is_some_and(|deadline| Instant::now() >= deadline) {
+            let _ = socket.close(None);
+            bail!("timed out waiting for final cloud transcription");
+        }
+        // Read responses even when a slow socket has accumulated a backlog.
+        for _ in 0..8 {
+            if close_by.is_some() {
+                break;
+            }
+            match next_audio(&mut rx)? {
+                AudioInput::Pending => break,
+                AudioInput::Pcm(bytes) => {
                     sent_samples += (bytes.len() / 2) as u64;
                     socket.send(Message::Binary(bytes.into()))?;
                 }
-                WsCommand::Finish => {
-                    if is_deepgram {
-                        let _ = socket.send(Message::Text("{\"type\":\"CloseStream\"}".into()));
+                AudioInput::Finish => {
+                    let finish = if is_deepgram {
+                        serde_json::json!({"type":"CloseStream"})
                     } else {
-                        let finish_msg = serde_json::json!({
-                            "header": {
-                                "action": "finish-task",
-                                "task_id": task_id,
-                                "streaming": "duplex"
-                            },
-                            "payload": { "input": {} }
-                        });
-                        let _ = socket.send(Message::Text(finish_msg.to_string().into()));
-                    }
-                    let _ = socket.close(None);
-                    return Ok(());
+                        serde_json::json!({
+                            "header":{"action":"finish-task","task_id":task_id,"streaming":"duplex"},
+                            "payload":{"input":{}}
+                        })
+                    };
+                    socket.send(Message::Text(finish.to_string().into()))?;
+                    close_by = Some(Instant::now() + Duration::from_secs(2));
                 }
             }
         }
 
         match socket.read() {
             Ok(Message::Text(txt)) => {
+                let Ok(value) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                if close_by.is_some()
+                    && (value["header"]["event"] == "task-finished" || value["type"] == "Metadata")
+                {
+                    let _ = socket.close(None);
+                    break;
+                }
                 if let Some(out) = parse_cloud_message(
                     is_deepgram,
-                    &txt,
+                    &value,
                     &mut utterance_id,
                     &mut active_start_ms,
-                    ((sent_samples * 1000) / (sample_rate as u64)) as i64,
+                    crate::audio::frames::frames_to_ms(sent_samples, sample_rate),
                 ) {
                     sink(out);
                 }
             }
-            Ok(Message::Close(_)) => break,
+            Ok(Message::Close(_)) if close_by.is_some() => break,
+            Ok(Message::Close(_)) => bail!("cloud connection closed before end of input"),
             Ok(_) => {}
             Err(tungstenite::Error::Io(e))
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
-                thread::sleep(Duration::from_millis(15));
+                continue;
             }
             Err(e) => return Err(e.into()),
         }
@@ -338,83 +396,52 @@ fn run_ws_loop(
 
 fn parse_cloud_message(
     is_deepgram: bool,
-    raw: &str,
+    v: &Value,
     utterance_id: &mut String,
     active_start_ms: &mut i64,
     fallback_now_ms: i64,
 ) -> Option<AsrOutput> {
-    let v: Value = serde_json::from_str(raw).ok()?;
-    if is_deepgram {
-        let transcript = v
-            .get("channel")?
-            .get("alternatives")?
-            .get(0)?
-            .get("transcript")?
-            .as_str()?
-            .trim()
-            .to_owned();
-        if transcript.is_empty() {
-            return None;
-        }
-        let is_final = v.get("is_final").and_then(Value::as_bool).unwrap_or(false);
-        let start_s = v.get("start").and_then(Value::as_f64).unwrap_or(0.0);
-        let dur_s = v.get("duration").and_then(Value::as_f64).unwrap_or(0.5);
-        let start_ms = (start_s * 1000.0).round() as i64;
-        let end_ms = ((start_s + dur_s) * 1000.0).round() as i64;
-        let id = utterance_id.clone();
-        if is_final {
-            *utterance_id = Uuid::new_v4().to_string();
-            Some(AsrOutput::Final {
-                utterance_id: id,
-                text: transcript,
-                start_ms,
-                end_ms,
-            })
-        } else {
-            Some(AsrOutput::Interim {
-                utterance_id: id,
-                text: transcript,
-                start_ms,
-                end_ms,
-            })
-        }
+    let (text, start_ms, end_ms, is_final) = if is_deepgram {
+        let start = v["start"].as_f64().unwrap_or(0.0);
+        let duration = v["duration"].as_f64().unwrap_or(0.5);
+        (
+            v.pointer("/channel/alternatives/0/transcript")?.as_str()?,
+            (start * 1000.0).round() as i64,
+            ((start + duration) * 1000.0).round() as i64,
+            v["is_final"].as_bool().unwrap_or(false),
+        )
     } else {
         let sentence = v.pointer("/payload/output/sentence")?;
-        let text = sentence.get("text")?.as_str()?.trim().to_owned();
-        if text.is_empty() {
-            return None;
-        }
-        let begin_ms = sentence
-            .get("begin_time")
-            .and_then(Value::as_i64)
-            .unwrap_or(*active_start_ms);
-        let end_ms = sentence
-            .get("end_time")
-            .and_then(Value::as_i64)
-            .unwrap_or(fallback_now_ms.max(begin_ms + 200));
-        let sentence_end = sentence
-            .get("sentence_end")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let id = utterance_id.clone();
-        if sentence_end {
-            *utterance_id = Uuid::new_v4().to_string();
-            *active_start_ms = end_ms;
-            Some(AsrOutput::Final {
-                utterance_id: id,
-                text,
-                start_ms: begin_ms,
-                end_ms,
-            })
-        } else {
-            Some(AsrOutput::Interim {
-                utterance_id: id,
-                text,
-                start_ms: begin_ms,
-                end_ms,
-            })
-        }
+        let start = sentence["begin_time"].as_i64().unwrap_or(*active_start_ms);
+        (
+            sentence["text"].as_str()?,
+            start,
+            sentence["end_time"]
+                .as_i64()
+                .unwrap_or_else(|| fallback_now_ms.max(start.saturating_add(200))),
+            sentence["sentence_end"].as_bool().unwrap_or(false),
+        )
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
     }
+    let id = if is_final {
+        *active_start_ms = end_ms.max(start_ms).max(0);
+        std::mem::replace(utterance_id, Uuid::new_v4().to_string())
+    } else {
+        utterance_id.clone()
+    };
+    Some(
+        Subtitle {
+            utterance_id: id,
+            text: text.to_owned(),
+            start_ms,
+            end_ms,
+            is_final,
+        }
+        .into(),
+    )
 }
 
 /// Tests WebSocket TLS/handshake connectivity to the configured cloud ASR endpoint.
@@ -430,11 +457,10 @@ pub fn test_cloud_connection(
             return configure_provider(optional, endpoint, api_key, api_secret, 16_000)
                 .and_then(|provider| provider.test());
         }
-        try_handshake(
-            provider,
-            &normalize_endpoint(provider, endpoint, 16_000),
-            api_key,
-        )
+        let url = normalize_endpoint(provider, endpoint, 16_000);
+        let mut socket = open_socket(provider, &url, api_key, CONNECT_TIMEOUT)?;
+        let _ = socket.close(None);
+        Ok(())
     });
     match result {
         Ok(()) => CloudTestResultDto {
@@ -450,20 +476,314 @@ pub fn test_cloud_connection(
     }
 }
 
-fn try_handshake(provider: &str, url: &str, api_key: &str) -> Result<()> {
-    let parsed = url::Url::parse(url).context("URL 格式无效")?;
-    if parsed.scheme() != "ws" && parsed.scheme() != "wss" {
-        bail!("WebSocket 地址必须以 ws:// 或 wss:// 开头");
-    }
-    let req = build_ws_request(provider, url, api_key)?;
-    let (mut socket, _) = tungstenite::connect(req)?;
-    let _ = socket.close(None);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use std::thread;
+
+    #[test]
+    fn redirects_refresh_the_request_without_forwarding_keys_to_other_origins() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        for same_origin in [false, true] {
+            let entry = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let url = format!("ws://{}/start", entry.local_addr().unwrap());
+            let peer = thread::spawn(move || {
+                let (mut stream, _) = entry.accept().unwrap();
+                let dest = if same_origin {
+                    entry
+                } else {
+                    TcpListener::bind(("127.0.0.1", 0)).unwrap()
+                };
+                let location = if same_origin {
+                    "/next".to_owned()
+                } else {
+                    format!("ws://{}/next", dest.local_addr().unwrap())
+                };
+                let headers = |stream: &TcpStream| {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    BufReader::new(stream)
+                        .lines()
+                        .map(Result::unwrap)
+                        .take_while(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .to_lowercase()
+                };
+                assert!(headers(&stream).contains("authorization: token demo"));
+                write!(stream, "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n").unwrap();
+                drop(stream);
+                let (mut next, _) = dest.accept().unwrap();
+                let request = headers(&next);
+                assert!(request.starts_with("get /next "));
+                assert_eq!(request.contains("authorization: token demo"), same_origin);
+                next.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            });
+            let error =
+                open_socket("Deepgram WS", &url, "demo", Duration::from_secs(1)).unwrap_err();
+            assert!(error.to_string().contains("403"), "{error}");
+            peer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn stalled_upgrade_cannot_hold_the_recording_open() {
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("ws://{}", server.local_addr().unwrap());
+        let (done, wait) = std::sync::mpsc::channel();
+        let peer = thread::spawn(move || {
+            let (_stream, _) = server.accept().unwrap();
+            wait.recv_timeout(Duration::from_secs(2)).is_ok()
+        });
+        assert!(open_socket("Deepgram WS", &url, "", Duration::from_millis(150)).is_err());
+        let _ = done.send(());
+        assert!(
+            peer.join().unwrap(),
+            "handshake only returned when the peer timed out"
+        );
+    }
+
+    #[test]
+    fn an_early_close_warns_once_and_stops_accepting_input() {
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("ws://{}", server.local_addr().unwrap());
+        let peer = thread::spawn(move || {
+            let (stream, _) = server.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            socket.close(None).unwrap();
+        });
+        let (warn, warnings) = std::sync::mpsc::channel();
+        let mut engine = CloudWsAsrEngine::new(
+            "Deepgram WS".into(),
+            url,
+            String::new(),
+            String::new(),
+            Arc::new(|_| {}),
+            Arc::new(move |msg| warn.send(msg).unwrap()),
+        );
+        engine.start(16_000).unwrap();
+        warnings.recv_timeout(Duration::from_secs(3)).unwrap();
+        for _ in 0..3 {
+            engine.push_recorded(Vec::new(), &[1; 160]).unwrap();
+            assert!(engine.worker.input.is_none());
+        }
+        engine.finish().unwrap();
+        peer.join().unwrap();
+        assert!(warnings.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_blocked_cloud_connection_drains_pcm_before_closing() {
+        for provider in ["Deepgram WS", "FunASR WS"] {
+            let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let url = format!("ws://{}", server.local_addr().unwrap());
+            let (gate, ready) = std::sync::mpsc::channel();
+            let peer = thread::spawn(move || {
+                let (stream, _) = server.accept().unwrap();
+                ready.recv().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(4)))
+                    .unwrap();
+                let mut socket = tungstenite::accept(stream).unwrap();
+                let mut bytes = Vec::new();
+                loop {
+                    match socket.read().unwrap() {
+                        Message::Binary(b) => {
+                            assert!(!b.is_empty() && b.len() <= 3200 && b.len().is_multiple_of(2));
+                            bytes.extend_from_slice(&b);
+                        }
+                        Message::Text(t) if t.contains("run-task") => {}
+                        Message::Text(t)
+                            if t.contains("CloseStream") || t.contains("finish-task") =>
+                        {
+                            break;
+                        }
+                        other => panic!("unexpected packet {other:?}"),
+                    }
+                }
+                socket.close(None).unwrap();
+                bytes
+            });
+            let (warn, warnings) = std::sync::mpsc::channel();
+            let mut engine = CloudWsAsrEngine::new(
+                provider.into(),
+                url,
+                String::new(),
+                String::new(),
+                Arc::new(|_| {}),
+                Arc::new(move |msg| warn.send(msg).unwrap()),
+            );
+            engine.start(16_000).unwrap();
+            assert!(engine.start(16_000).is_err());
+            let pcm: Vec<i16> = (0..105_937).map(|n| (n * 139) as i16).collect();
+            for block in pcm.chunks(173) {
+                engine.push_recorded(Vec::new(), block).unwrap();
+            }
+            gate.send(()).unwrap();
+            engine.finish().unwrap();
+            assert_eq!(peer.join().unwrap(), pcm_bytes(&pcm).as_ref());
+            assert!(warnings.try_recv().is_err());
+        }
+    }
+
+    struct CheckSettings(CloudSettings, u32);
+
+    impl CloudAsrProvider for CheckSettings {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn settings_fields(&self) -> &'static [echo_asr_provider::CloudSettingField] {
+            &[]
+        }
+        fn configure(
+            &self,
+            settings: &CloudSettings,
+            rate: u32,
+        ) -> Result<Box<dyn CloudAsrSession>> {
+            assert_eq!(settings, &self.0);
+            assert_eq!(rate, self.1);
+            bail!("verified")
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn plugin_init_is_idempotent_and_forwards_every_setting(
+            repetitions in 1usize..10, rate in 8000u32..96001,
+            url in ".{0,40}", key in ".{0,24}", secret in ".{0,24}"
+        ) {
+            for _ in 0..repetitions {
+                crate::asr::init_cloud_plugins().unwrap();
+            }
+            let plugins = echo_asr_provider::providers();
+            prop_assert_eq!(plugins.len(), usize::from(cfg!(echo_iflytek)));
+            prop_assert_eq!(
+                optional_cloud_provider(),
+                cfg!(echo_iflytek).then_some("讯飞转写")
+            );
+            let checker = CheckSettings(
+                CloudSettings::from([
+                    ("endpoint".to_owned(), url.clone()),
+                    ("apiKey".to_owned(), key.clone()),
+                    ("apiSecret".to_owned(), secret.clone()),
+                ]),
+                rate,
+            );
+            let err = configure_provider(&checker, &url, &key, &secret, rate)
+                .err()
+                .unwrap();
+            prop_assert_eq!(err.to_string(), "verified");
+        }
+
+        #[test]
+        fn cloud_revisions_keep_ids_until_final_and_never_invert_time(
+            deepgram in any::<bool>(), start in any::<i64>(), end in any::<i64>(),
+            flags in prop::collection::vec(any::<bool>(),1..15)
+        ) {
+            let mut id = String::from("first");
+            let mut active = 0;
+            for final_flag in flags {
+                let raw = if deepgram {
+                    serde_json::json!({"channel":{"alternatives":[{"transcript":" test "}]},"start":start,"duration":end,"is_final":final_flag})
+                } else {
+                    serde_json::json!({"payload":{"output":{"sentence":{"text":" test ","begin_time":start,"end_time":end,"sentence_end":final_flag}}}})
+                };
+                let previous = id.clone();
+                let line = parse_cloud_message(deepgram, &raw, &mut id, &mut active, 0).unwrap();
+                let (actual, uid, text, lo, hi) = match line {
+                    AsrOutput::Final {
+                        utterance_id,
+                        text,
+                        start_ms,
+                        end_ms,
+                    } => (true, utterance_id, text, start_ms, end_ms),
+                    AsrOutput::Interim {
+                        utterance_id,
+                        text,
+                        start_ms,
+                        end_ms,
+                    } => (false, utterance_id, text, start_ms, end_ms),
+                };
+                prop_assert_eq!(actual, final_flag);
+                prop_assert_eq!(&uid, &previous);
+                prop_assert_eq!(id != previous, final_flag);
+                prop_assert_eq!(text, "test");
+                prop_assert!(lo >= 0 && hi >= lo);
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(12))]
+        #[test]
+        fn a_final_sent_after_the_last_pcm_reaches_the_sink(
+            deepgram in any::<bool>(), blocks in 1usize..7, delay in 0u64..35,
+        ) {
+            let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let url = format!("ws://{}", server.local_addr().unwrap());
+            let peer = thread::spawn(move || {
+                let (stream, _) = server.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut socket = tungstenite::accept(stream).unwrap();
+                let mut received = Vec::new();
+                loop {
+                    match socket.read().unwrap() {
+                        Message::Binary(bytes) => received.extend_from_slice(&bytes),
+                        Message::Text(t)
+                            if t.contains("CloseStream") || t.contains("finish-task") =>
+                        {
+                            break;
+                        }
+                        Message::Text(t) if t.contains("run-task") => continue,
+                        unexpected => panic!("unexpected message: {unexpected:?}"),
+                    }
+                }
+                thread::sleep(Duration::from_millis(delay));
+                let line = if deepgram {
+                    r#"{"channel":{"alternatives":[{"transcript":"done"}]},"is_final":true}"#
+                } else {
+                    r#"{"payload":{"output":{"sentence":{"text":"done","sentence_end":true}}}}"#
+                };
+                let _ = socket.send(Message::Text(line.into()));
+                let _ = socket.close(None);
+                received
+            });
+            let (tx, rx) = std::sync::mpsc::channel();
+            let name = if deepgram { "Deepgram WS" } else { "FunASR WS" };
+            let mut engine = CloudWsAsrEngine::new(
+                name.into(),
+                url,
+                String::new(),
+                String::new(),
+                Arc::new(move |line| tx.send(line).unwrap()),
+                Arc::new(|_| {}),
+            );
+            engine.start(16_000).unwrap();
+            for _ in 0..blocks {
+                engine.push_pcm(&[0.0, 1.0, -1.0]).unwrap();
+            }
+            engine.finish().unwrap();
+            engine.finish().unwrap();
+            prop_assert_eq!(
+                peer.join().unwrap(),
+                [0u8, 0, 255, 127, 1, 128].repeat(blocks)
+            );
+            let finals: Vec<_> = rx
+                .try_iter()
+                .filter_map(|line| match line {
+                    AsrOutput::Final { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect();
+            prop_assert_eq!(finals, vec!["done"]);
+        }
+    }
 
     #[test]
     fn unavailable_provider_is_rejected_before_connecting() {

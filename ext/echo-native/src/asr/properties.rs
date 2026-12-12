@@ -1,0 +1,119 @@
+use super::sensevoice::{
+    Decoded, drop_context, forced_cut, join_tokens, split_sentences, stable_prefix,
+};
+use super::vad::VoiceActivityDetector;
+use super::*;
+use proptest::prelude::*;
+
+fn voiced_trace(samples: &[f32], block: usize, silence: u32) -> Vec<vad::VadEvent> {
+    let mut vad = VoiceActivityDetector::new(16_000, silence);
+    let mut events = Vec::new();
+    for chunk in samples.chunks(block) {
+        events.extend(vad.push_pcm(chunk));
+    }
+    events.extend(vad.finish());
+    assert!(vad.finish().is_none());
+    events
+}
+
+fn unspaced(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+proptest! {
+    #[test]
+    fn sentences_partition_the_exact_source_interval(
+        text in "[a你们.1! 。？！…😀▁，\t]{0,110}",
+        start in any::<i64>(),
+        length in 0i64..2100
+    ) {
+        let end = start.saturating_add(length);
+        let rows = split_sentences(&text, start, end);
+        prop_assert_eq!(rows.is_empty(), text.trim().is_empty());
+        let mut at = start;
+        let mut joined = String::new();
+        let minimum = 50.min((end - start) / rows.len().max(1) as i64);
+        for row in rows {
+            prop_assert!(!row.text.trim().is_empty());
+            prop_assert_eq!(row.start_ms, at);
+            prop_assert!(row.end_ms - row.start_ms >= minimum);
+            joined.push_str(&row.text);
+            at = row.end_ms;
+        }
+        prop_assert_eq!(unspaced(&joined), unspaced(&text));
+        if !text.trim().is_empty() {
+            prop_assert_eq!(at, end);
+        }
+    }
+
+    #[test]
+    fn stable_prefix_and_remaining_context_reconstruct_the_text(
+        left in "[中文a-z😀]{1,18}", sign in "[。，!；?]{1,4}",
+        right in "[你好a-z😀]{1,18}", step_ms in 180u16..550
+    ) {
+        let text = format!("{left}{sign}{right}");
+        let tokens = text.chars().map(|c| c.to_string()).collect::<Vec<_>>();
+        let times = (1..=tokens.len())
+            .map(|i| (i * usize::from(step_ms)) as f32 / 1000.0)
+            .collect::<Vec<_>>();
+        let stable = stable_prefix(&tokens, &times).unwrap();
+        let forced = forced_cut(&tokens, &times, 0.0).unwrap();
+        prop_assert_eq!(&stable, &forced);
+        prop_assert_eq!(&stable.text, &format!("{left}{sign}"));
+        let n = stable.text.chars().count();
+        prop_assert!(times[n - 1] <= stable.cut_secs && stable.cut_secs < times[n]);
+        prop_assert!(stable_prefix(&tokens, &times[1..]).is_none());
+        prop_assert!(forced_cut(&tokens, &times[1..], 0.0).is_none());
+        let decoded = Decoded {
+            text: join_tokens(&tokens),
+            tokens,
+            timestamps: times,
+        };
+        let suffix = drop_context(decoded, stable.cut_secs).unwrap();
+        prop_assert_eq!(suffix.tokens.len(), suffix.timestamps.len());
+        prop_assert_eq!(stable.text + &suffix.text, text);
+    }
+
+    #[test]
+    fn fallback_vad_does_not_depend_on_worker_batching(
+        levels in prop::collection::vec((any::<bool>(),1usize..4000),1..15),
+        size in 1usize..1100, silence in 0u32..1000
+    ) {
+        let samples = levels
+            .into_iter()
+            .flat_map(|(voiced, n)| std::iter::repeat_n(if voiced { 0.12 } else { 0.0 }, n))
+            .collect::<Vec<_>>();
+        prop_assert_eq!(
+            voiced_trace(&samples, size, silence),
+            voiced_trace(&samples, samples.len(), silence)
+        );
+    }
+
+    #[test]
+    fn caches_reuse_only_the_same_configuration(
+        keys in prop::collection::vec((0u8..3,0u32..3000),2..30)
+    ) {
+        let cache = Mutex::new(None);
+        let mut prev = None;
+        for (file, ms) in keys {
+            let key = (file, ms.clamp(400, 2000));
+            let model = cached(&cache, key, || Ok(key)).unwrap();
+            prop_assert_eq!(*model, key);
+            if let Some(old) = prev {
+                prop_assert_eq!(Arc::ptr_eq(&old, &model), *old == key);
+            }
+            prev = Some(model);
+        }
+    }
+}
+
+#[test]
+fn short_sentences_do_not_overlap_or_extend_the_recording() {
+    for (start, end) in [(0, 100), (0, 1), (12, 10), (i64::MIN, i64::MAX)] {
+        let rows = split_sentences("甲。乙。丙。", start, end);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].start_ms, start);
+        assert_eq!(rows[2].end_ms, end.max(start));
+        assert!(rows.windows(2).all(|p| p[0].end_ms == p[1].start_ms));
+    }
+}

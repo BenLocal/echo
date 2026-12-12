@@ -12,8 +12,8 @@ nsh-core = "0.9.0"
 rusqlite = { version = "0.37.0", features = ["bundled"] }
 cpal = "0.18.2"
 symphonia = { version = "0.5.5", features = ["flac", "ogg", "vorbis", "wav", "pcm"] }
-flacenc = "0.5.1"
-hound = "3.5.1"
+flacenc = { version = "0.5.1", default-features = false }
+bytemuck = "1"
 sherpa-onnx = { version = "1.13", default-features = false }
 async-channel = "2.5.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -27,7 +27,7 @@ ring = "0.17"
 directories = "6.0.0"
 url = "2.5"
 tungstenite = { version = "0.26.2", features = ["native-tls"] }
-tempfile = "3.15"
+tempfile = "3.27"
 sonora = "0.3.0"
 rtrb = "0.3"
 
@@ -36,3 +36,7 @@ alsa = "0.11"
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1.2"
+
+[dev-dependencies]
+hound = "3.5.1"
+proptest = { version = "1", default-features = false, features = ["std"] }

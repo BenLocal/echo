@@ -3,16 +3,16 @@
 //! Paraformer Streaming natively decodes audio incrementally without offline
 //! sliding-window re-decoding or an external CT-Transformer punctuation model.
 
-use std::collections::HashMap;
+use super::{ModelCache, cached};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use sherpa_onnx::{OnlineRecognizer, OnlineRecognizerConfig, OnlineStream};
 use uuid::Uuid;
 
 use crate::asr::{AsrEngine, AsrOutput, AsrSink};
-use crate::audio::resampler::TARGET_SAMPLE_RATE;
+use crate::audio::frames::{TARGET_SAMPLE_RATE, samples_to_ms};
 
 /// Resolved local files required for streaming Paraformer inference.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -22,46 +22,33 @@ pub struct ParaformerAssets {
     pub tokens: PathBuf,
 }
 
-fn online_cache() -> &'static Mutex<HashMap<ParaformerAssets, Arc<OnlineRecognizer>>> {
-    static CACHE: OnceLock<Mutex<HashMap<ParaformerAssets, Arc<OnlineRecognizer>>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 fn load_cached_online_recognizer(
     assets: &ParaformerAssets,
     vad_silence_ms: u32,
 ) -> Result<Arc<OnlineRecognizer>> {
-    {
-        let cache = online_cache().lock().unwrap();
-        if let Some(existing) = cache.get(assets) {
-            return Ok(existing.clone());
-        }
-    }
+    static CACHE: ModelCache<(ParaformerAssets, u32), OnlineRecognizer> = Mutex::new(None);
+    let vad_silence_ms = vad_silence_ms.clamp(400, 2000);
+    cached(&CACHE, (assets.clone(), vad_silence_ms), || {
+        let mut cfg = OnlineRecognizerConfig::default();
+        cfg.model_config.paraformer.encoder = Some(assets.encoder.to_string_lossy().into_owned());
+        cfg.model_config.paraformer.decoder = Some(assets.decoder.to_string_lossy().into_owned());
+        cfg.model_config.tokens = Some(assets.tokens.to_string_lossy().into_owned());
+        cfg.model_config.num_threads = 2;
+        cfg.model_config.provider = Some("cpu".to_owned());
+        cfg.model_config.debug = false;
+        cfg.decoding_method = Some("greedy_search".to_owned());
+        cfg.enable_endpoint = true;
+        cfg.rule1_min_trailing_silence = 2.4;
+        cfg.rule2_min_trailing_silence = vad_silence_ms as f32 / 1000.0;
+        cfg.rule3_min_utterance_length = 20.0;
 
-    let mut cfg = OnlineRecognizerConfig::default();
-    cfg.model_config.paraformer.encoder = Some(assets.encoder.to_string_lossy().into_owned());
-    cfg.model_config.paraformer.decoder = Some(assets.decoder.to_string_lossy().into_owned());
-    cfg.model_config.tokens = Some(assets.tokens.to_string_lossy().into_owned());
-    cfg.model_config.num_threads = 2;
-    cfg.model_config.provider = Some("cpu".to_owned());
-    cfg.model_config.debug = false;
-    cfg.decoding_method = Some("greedy_search".to_owned());
-    cfg.enable_endpoint = true;
-    cfg.rule1_min_trailing_silence = 2.4;
-    cfg.rule2_min_trailing_silence = (vad_silence_ms as f32 / 1000.0).clamp(0.4, 2.0);
-    cfg.rule3_min_utterance_length = 20.0;
-
-    let created = Arc::new(OnlineRecognizer::create(&cfg).with_context(|| {
-        format!(
-            "failed to create Paraformer OnlineRecognizer from {}",
-            assets.encoder.display()
-        )
-    })?);
-
-    let mut cache = online_cache().lock().unwrap();
-    let entry = cache.entry(assets.clone()).or_insert_with(|| created);
-    Ok(entry.clone())
+        OnlineRecognizer::create(&cfg).with_context(|| {
+            format!(
+                "failed to create Paraformer OnlineRecognizer from {}",
+                assets.encoder.display()
+            )
+        })
+    })
 }
 
 /// Native online streaming Paraformer ASR engine.
@@ -92,7 +79,7 @@ impl ParaformerStreamingEngine {
     }
 
     fn current_ms(&self) -> i64 {
-        ((self.total_samples * 1000) / (TARGET_SAMPLE_RATE as u64)) as i64
+        samples_to_ms(self.total_samples)
     }
 
     fn decode_available(&mut self) {
@@ -116,31 +103,31 @@ impl ParaformerStreamingEngine {
         }
 
         if self.recognizer.is_endpoint(&self.stream) {
-            let text = std::mem::take(&mut self.last_text);
+            self.emit_final();
+            self.recognizer.reset(&self.stream);
+        }
+    }
+
+    fn emit_final(&mut self) {
+        let text = std::mem::take(&mut self.last_text);
+        if !text.is_empty() {
             let start_ms = self
                 .utterance_start_ms
                 .take()
                 .unwrap_or_else(|| self.current_ms());
             let end_ms = self.current_ms().max(start_ms + 50);
             let uid = std::mem::replace(&mut self.current_utterance_id, Uuid::new_v4().to_string());
-            if !text.is_empty() {
-                (self.sink)(AsrOutput::Final {
-                    utterance_id: uid,
-                    text,
-                    start_ms,
-                    end_ms,
-                });
-            }
-            self.recognizer.reset(&self.stream);
+            (self.sink)(AsrOutput::Final {
+                utterance_id: uid,
+                text,
+                start_ms,
+                end_ms,
+            });
         }
     }
 }
 
 impl AsrEngine for ParaformerStreamingEngine {
-    fn start(&mut self, _sample_rate: u32) -> Result<()> {
-        Ok(())
-    }
-
     fn push_pcm(&mut self, pcm_16k_mono: &[f32]) -> Result<()> {
         if pcm_16k_mono.is_empty() {
             return Ok(());
@@ -157,25 +144,11 @@ impl AsrEngine for ParaformerStreamingEngine {
         let tail_silence = vec![0.0_f32; (TARGET_SAMPLE_RATE as usize) / 2];
         self.stream
             .accept_waveform(TARGET_SAMPLE_RATE as i32, &tail_silence);
-        self.total_samples += tail_silence.len() as u64;
+        // Padding helps the decoder flush but is not part of the recording.
         self.stream.input_finished();
         self.decode_available();
 
-        let text = std::mem::take(&mut self.last_text);
-        if !text.is_empty() {
-            let start_ms = self
-                .utterance_start_ms
-                .take()
-                .unwrap_or_else(|| self.current_ms());
-            let end_ms = self.current_ms().max(start_ms + 50);
-            let uid = std::mem::replace(&mut self.current_utterance_id, Uuid::new_v4().to_string());
-            (self.sink)(AsrOutput::Final {
-                utterance_id: uid,
-                text,
-                start_ms,
-                end_ms,
-            });
-        }
+        self.emit_final();
         Ok(())
     }
 }

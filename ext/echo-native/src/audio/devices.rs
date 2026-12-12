@@ -29,6 +29,10 @@ pub(super) fn is_monitor_name(name: &str) -> bool {
         .any(|keyword| lower.contains(keyword))
 }
 
+pub(super) fn eligible_monitor(name: &str, microphone: Option<&str>) -> bool {
+    Some(name) != microphone && is_monitor_name(name)
+}
+
 /// Enumerates available audio input devices (including Linux monitor sources when present).
 pub fn list_input_devices() -> Vec<AudioDeviceDto> {
     let host = cpal::default_host();
@@ -84,5 +88,36 @@ pub fn system_audio_status(devices: &[AudioDeviceDto]) -> String {
     {
         let _ = devices;
         "系统音频回环支持".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn fallback_monitor_matches_case_insensitively_but_never_selects_the_microphone(
+            keyword in prop::sample::select(vec!["monitor","loopback","blackhole","soundflower"]),
+            prefix in "[0-9 ._-]{0,15}", mask in any::<u16>()
+        ) {
+            let device = keyword
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if mask & (1 << i) == 0 {
+                        c
+                    } else {
+                        c.to_ascii_uppercase()
+                    }
+                })
+                .collect::<String>();
+            let device = prefix.clone() + &device;
+            prop_assert!(eligible_monitor(&device, None));
+            prop_assert!(eligible_monitor(&device, Some("mic")));
+            prop_assert!(!eligible_monitor(&device, Some(&device)));
+            prop_assert!(!eligible_monitor(&prefix, None));
+        }
     }
 }

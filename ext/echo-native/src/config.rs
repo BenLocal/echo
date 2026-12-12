@@ -241,6 +241,44 @@ pub fn dir_byte_size(dir: &Path) -> i64 {
 mod tests {
     use super::*;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn partial_legacy_configuration_round_trips_and_bit_flips_are_rejected(
+            api in ".{0,32}", secret in proptest::option::of(".{0,32}"),
+            bit in any::<u16>(), toggle in proptest::option::of(any::<bool>())
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.json");
+            let legacy = serde_json::json!({"cloudApiKey":api, "iflytekApiSecret":secret,"echoCancellation":toggle});
+            fs::write(&path, legacy.to_string()).unwrap();
+            let config = load_config(dir.path()).unwrap();
+            prop_assert_eq!(
+                config,
+                AppConfig {
+                    cloud_api_key: api,
+                    iflytek_api_secret: secret,
+                    echo_cancellation: toggle,
+                    ..Default::default()
+                }
+            );
+            let mut disk: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            prop_assert!(ASR_FIELDS.iter().all(|&k| disk.get(k).is_none()));
+            let field = &mut disk[ENCRYPTED_ASR_FIELD]["data"];
+            let mut data = STANDARD.decode(field.as_str().unwrap()).unwrap();
+            let byte = usize::from(bit / 8) % data.len();
+            data[byte] ^= 1 << (bit % 8);
+            *field = Value::String(STANDARD.encode(data));
+            let modified = serde_json::to_vec(&disk).unwrap();
+            fs::write(&path, &modified).unwrap();
+            prop_assert!(load_config(dir.path()).is_err());
+            prop_assert_eq!(fs::read(&path).unwrap(), modified);
+        }
+    }
+
     #[test]
     fn migrates_plaintext_asr_and_keeps_existing_values() {
         let dir = tempfile::tempdir().unwrap();

@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use sherpa_onnx::{
@@ -16,8 +17,34 @@ const MODEL: &[u8] = include_bytes!(concat!(
     "/../../assets/gtcrn/gtcrn_simple.onnx"
 ));
 
+// One controller prepares handles for a single FIFO audio worker. Only that
+// worker runs the shared model, flushing and resetting it before each change.
+// Drop the cache with the recording so no model or audio crosses sessions.
+#[derive(Default)]
+pub(crate) struct DenoiseSession(Option<Arc<OnlineSpeechDenoiser>>);
+
+impl DenoiseSession {
+    pub(crate) fn prepare(&mut self, enabled: bool) -> Result<Option<MicDenoiser>> {
+        if !enabled {
+            return Ok(None);
+        }
+        let filter = match &self.0 {
+            Some(model) => MicDenoiser {
+                model: model.clone(),
+                system_samples: VecDeque::new(),
+            },
+            None => {
+                let filter = MicDenoiser::new().context("无法启动麦克风降噪")?;
+                self.0 = Some(filter.model.clone());
+                filter
+            }
+        };
+        Ok(Some(filter))
+    }
+}
+
 pub(crate) struct MicDenoiser {
-    model: OnlineSpeechDenoiser,
+    model: Arc<OnlineSpeechDenoiser>,
     system_samples: VecDeque<i16>,
 }
 
@@ -46,7 +73,7 @@ impl MicDenoiser {
             "GTCRN 采样率不匹配"
         );
         Ok(Self {
-            model,
+            model: Arc::new(model),
             system_samples: VecDeque::new(),
         })
     }
@@ -62,6 +89,7 @@ impl MicDenoiser {
 
     pub(super) fn flush(&mut self) -> Vec<f32> {
         let tail = self.model.flush().samples;
+        self.model.reset();
         self.mix_pending_system(tail)
     }
 
@@ -81,6 +109,37 @@ pub(super) fn mix_system_audio(mic: &mut [f32], system: impl IntoIterator<Item =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resetting_gtcrn_is_equivalent_to_a_fresh_stream() {
+        fn run(d: &mut MicDenoiser, seed: usize, size: usize) -> Vec<f32> {
+            let samples: Vec<f32> = (seed..seed + size)
+                .map(|n| (n as f32 * 0.031).sin() * 0.12)
+                .collect();
+            let mut output: Vec<_> = samples
+                .chunks(217)
+                .flat_map(|chunk| d.process(chunk, vec![(seed % 8192) as i16; chunk.len()]))
+                .collect();
+            output.extend(d.flush());
+            assert_eq!(output.len(), samples.len());
+            assert!(d.system_samples.is_empty());
+            output
+        }
+        let mut filters = DenoiseSession::default();
+        for (i, size) in [0, 1, 159, 160, 161, 319, 320, 499, 1352, 8900, 77]
+            .into_iter()
+            .enumerate()
+        {
+            let seed = i * 1283;
+            let mut cached = filters.prepare(true).unwrap().unwrap();
+            let recycled = run(&mut cached, seed, size);
+            let mut new = MicDenoiser::new().unwrap();
+            let expected = run(&mut new, seed, size);
+            assert_eq!(recycled, expected, "samples={size}");
+            assert!(filters.prepare(false).unwrap().is_none());
+            assert!(Arc::ptr_eq(filters.0.as_ref().unwrap(), &cached.model));
+        }
+    }
 
     #[test]
     fn gtcrn_preserves_the_system_track_alignment_through_flush() {

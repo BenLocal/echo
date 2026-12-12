@@ -4,9 +4,11 @@ pub mod capture;
 pub(crate) mod denoise;
 pub mod devices;
 mod echo_cancel;
+pub(crate) mod frames;
 #[cfg(target_os = "linux")]
 mod linux_monitor;
 pub mod macos_perm;
 mod playback_reference;
+pub(crate) mod preview;
 pub mod resampler;
 pub mod writer;

@@ -1,29 +1,28 @@
-//! `symphonia`-based millisecond-seek audio decoder, `cpal` playback engine, and waveform generator.
+//! Packet-based decoding, waveform extraction and bounded, seekable playback.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::DecoderOptions;
-use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
+use symphonia::core::codecs::Decoder;
+use symphonia::core::errors::Error as DecodeError;
+use symphonia::core::formats::{FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
 
-use crate::audio::capture::EventEmitter;
-use crate::audio::resampler::TARGET_SAMPLE_RATE;
-use crate::types::{NativeEvent, PlaybackProgressEvent};
+use crate::audio::capture::{EventEmitter, emit};
+use crate::audio::frames::{TARGET_SAMPLE_RATE, bar_end, frames_to_ms, seek_frame};
+use crate::audio::preview;
+use crate::db::Database;
+use crate::types::PlaybackProgressEvent;
 
-/// Decoded mono audio clip ready for playback or waveform extraction.
 #[derive(Debug, Clone)]
 pub struct DecodedAudio {
     pub sample_rate: u32,
@@ -32,589 +31,699 @@ pub struct DecodedAudio {
     pub duration_ms: i64,
 }
 
-/// Probes and decodes an audio file from `start_ms` onwards using `symphonia`.
-pub fn decode_audio_from(path: &Path, start_ms: i64) -> Result<DecodedAudio> {
-    let file = File::open(path)
-        .with_context(|| format!("failed to open audio file {}", path.display()))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+struct AudioReader {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn Decoder>,
+    track_id: u32,
+    sample_rate: u32,
+    channels: usize,
+    frames: Option<u64>,
+    target: u64,
+    buffer: Option<SampleBuffer<f32>>,
+}
 
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-
-    let probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .with_context(|| format!("symphonia failed to probe {}", path.display()))?;
-
-    let mut format = probed.format;
-    let track = format
-        .default_track()
-        .context("audio file contains no default audio track")?
-        .clone();
-
-    let track_id = track.id;
-    let sample_rate = track.codec_params.sample_rate.unwrap_or(TARGET_SAMPLE_RATE);
-    let channels = track
-        .codec_params
-        .channels
-        .map(|c| c.count())
-        .unwrap_or(1)
-        .max(1);
-
-    let total_duration_ms = track
-        .codec_params
-        .n_frames
-        .map(|n| ((n as u128 * 1000) / (sample_rate as u128)) as i64)
-        .unwrap_or(0);
-
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .context("symphonia failed to create decoder")?;
-
-    let mut actual_start_ts: u64 = 0;
-    let target_ts = ((start_ms.max(0) as u128) * (sample_rate as u128) / 1000) as u64;
-
-    if start_ms > 0 {
-        let seek_time = Time::from(Duration::from_millis(start_ms as u64));
-        if let Ok(seeked) = format.seek(
-            SeekMode::Accurate,
-            SeekTo::Time {
-                time: seek_time,
-                track_id: Some(track_id),
-            },
-        ) {
-            actual_start_ts = seeked.actual_ts;
-            decoder.reset();
+impl AudioReader {
+    fn open(path: &Path, start_ms: i64) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let mut hint = Hint::new();
+        if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+            hint.with_extension(ext);
         }
+        let source = MediaSourceStream::new(Box::new(file), Default::default());
+        let mut format = symphonia::default::get_probe()
+            .format(&hint, source, &Default::default(), &Default::default())?
+            .format;
+        let track = format.default_track().context("missing audio track")?;
+        let track_id = track.id;
+        let params = &track.codec_params;
+        let sample_rate = params.sample_rate.unwrap_or(TARGET_SAMPLE_RATE);
+        ensure!(sample_rate > 0, "invalid sample rate");
+        let channels = params.channels.map_or(1, |c| c.count()).max(1);
+        let frames = params.n_frames.filter(|&n| n > 0);
+        let decoder = symphonia::default::get_codecs().make(params, &Default::default())?;
+        let target = seek_frame(start_ms, sample_rate);
+        if target > 0 && frames.is_none_or(|len| target < len) {
+            // Some containers have no seek index. In that case read sequentially
+            // and discard every packet preceding the requested sample.
+            if !matches!(format.seek(SeekMode::Accurate, SeekTo::TimeStamp { ts: target, track_id }),
+                Ok(pos) if pos.actual_ts <= target)
+            {
+                let mut reader = Self::open(path, 0)?;
+                reader.target = target;
+                return Ok(reader);
+            }
+        }
+        Ok(Self {
+            format,
+            decoder,
+            track_id,
+            sample_rate,
+            channels,
+            frames,
+            target,
+            buffer: None,
+        })
     }
 
-    let mut out_samples = Vec::new();
-    let mut sample_buf: Option<SampleBuffer<f32>> = None;
-    let mut skipped_initial = false;
+    fn duration_ms(&self) -> Option<i64> {
+        self.frames.map(|n| frames_to_ms(n, self.sample_rate))
+    }
 
-    loop {
-        let packet = match format.next_packet() {
-            Ok(pkt) => pkt,
-            Err(SymphoniaError::IoError(err))
-                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                break;
-            }
-            Err(SymphoniaError::ResetRequired) => {
-                decoder.reset();
+    /// Append at most one decoded packet, preserving the exact in-packet seek offset.
+    fn append(&mut self, samples: &mut Vec<f32>) -> Result<bool> {
+        if self.frames.is_some_and(|n| self.target >= n) {
+            return Ok(false);
+        }
+        loop {
+            let packet = match self.format.next_packet() {
+                Ok(packet) => packet,
+                Err(DecodeError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Ok(false);
+                }
+                Err(DecodeError::ResetRequired) => {
+                    self.decoder.reset();
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if packet.track_id() != self.track_id {
                 continue;
             }
-            Err(_) => break,
-        };
-
-        if packet.track_id() != track_id {
-            continue;
-        }
-
-        let pkt_ts = packet.ts();
-        match decoder.decode(&packet) {
-            Ok(decoded) => {
-                let spec = *decoded.spec();
-                let frames = decoded.frames();
-                let ch = spec.channels.count().max(1);
-                let buf = sample_buf.get_or_insert_with(|| {
-                    SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
-                });
-                buf.copy_interleaved_ref(decoded);
-                let slice = buf.samples();
-
-                // Trim leading samples inside the packet if seek landed slightly before target_ts.
-                let skip_frames = if !skipped_initial && target_ts > pkt_ts {
-                    skipped_initial = true;
-                    ((target_ts - pkt_ts) as usize).min(frames)
-                } else {
-                    skipped_initial = true;
-                    0
-                };
-
-                let _ = actual_start_ts;
-                for frame in slice[skip_frames * ch..].chunks_exact(ch) {
-                    let sum: f32 = frame.iter().copied().sum();
-                    out_samples.push(sum / (ch as f32));
-                }
+            let decoded = match self.decoder.decode(&packet) {
+                Ok(audio) => audio,
+                Err(DecodeError::DecodeError(_)) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let skip = self.target.saturating_sub(packet.ts());
+            if skip >= decoded.frames() as u64 {
+                continue;
             }
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(_) => break,
+            let spec = *decoded.spec();
+            let channels = spec.channels.count().max(1);
+            if self
+                .buffer
+                .as_ref()
+                .is_none_or(|buf| buf.capacity() < decoded.frames() * channels)
+            {
+                self.buffer = Some(SampleBuffer::new(decoded.capacity() as u64, spec));
+            }
+            let buffer = self.buffer.as_mut().unwrap();
+            buffer.copy_interleaved_ref(decoded);
+            let data = &buffer.samples()[skip as usize * channels..];
+            if channels == 1 {
+                samples.extend_from_slice(data);
+            } else {
+                samples.extend(
+                    data.chunks_exact(channels)
+                        .map(|f| f.iter().sum::<f32>() / channels as f32),
+                );
+            }
+            return Ok(true);
         }
     }
+}
 
-    let computed_ms = if total_duration_ms > 0 {
-        total_duration_ms
-    } else {
-        start_ms + (((out_samples.len() as u128 * 1000) / (sample_rate as u128)) as i64)
-    };
+/// The file can reach its final name before SQLite records the last progress
+/// update. Echo writes the frame count into either container on publication.
+pub(crate) fn recording_info(path: &Path) -> Result<(i64, i64)> {
+    let metadata = path.metadata()?;
+    ensure!(metadata.is_file(), "not a recording");
+    let reader = AudioReader::open(path, 0)?;
+    Ok((
+        metadata.len() as i64,
+        reader.duration_ms().context("missing frame count")?,
+    ))
+}
 
+pub fn decode_audio_from(path: &Path, start_ms: i64) -> Result<DecodedAudio> {
+    let mut reader = AudioReader::open(path, start_ms)?;
+    let mut samples = Vec::new();
+    while reader.append(&mut samples)? {}
+    let duration_ms = reader.duration_ms().unwrap_or_else(|| {
+        start_ms
+            .max(0)
+            .saturating_add(frames_to_ms(samples.len() as u64, reader.sample_rate))
+    });
     Ok(DecodedAudio {
-        sample_rate,
-        channels,
-        samples: out_samples,
-        duration_ms: computed_ms,
+        sample_rate: reader.sample_rate,
+        channels: reader.channels,
+        samples,
+        duration_ms,
     })
 }
 
-/// Computes `bins` normalized amplitude bars `[0.08, 0.96]` from an audio file using `symphonia`.
+/// Partition all samples, including a partial last bin. Never discard the tail peak.
 pub fn compute_waveform(path: &Path, bins: usize) -> Result<Vec<f64>> {
-    let bins = bins.max(1);
-    let decoded = decode_audio_from(path, 0)?;
-    if decoded.samples.is_empty() {
-        return Ok(vec![0.12; bins]);
+    if bins == preview::BINS
+        && let Some(bars) = preview::read(path)
+    {
+        return Ok(bars);
     }
-    let chunk_size = (decoded.samples.len() / bins).max(1);
-    let mut bars = Vec::with_capacity(bins);
-    for i in 0..bins {
-        let start = i * chunk_size;
-        if start >= decoded.samples.len() {
-            bars.push(0.10);
-            continue;
+    decode_waveform(path, bins)
+}
+
+fn decode_waveform(path: &Path, bins: usize) -> Result<Vec<f64>> {
+    let bins = bins.max(1);
+    let mut reader = AudioReader::open(path, 0)?;
+    let mut samples = Vec::new();
+    let total = match reader.frames {
+        Some(n) => usize::try_from(n)?,
+        _ => {
+            while reader.append(&mut samples)? {}
+            samples.len()
         }
-        let end = ((i + 1) * chunk_size).min(decoded.samples.len());
-        let slice = &decoded.samples[start..end];
-        let peak = slice.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
-        let amp = (0.08 + (peak as f64) * 0.88).clamp(0.08, 0.96);
-        bars.push(amp);
+    };
+    let mut bars = vec![0.10; bins];
+    let mut offset = 0;
+    let mut bin = 0;
+    let mut peak = 0.0_f32;
+    while offset < total && (!samples.is_empty() || reader.append(&mut samples)?) {
+        let mut rest = samples.as_slice();
+        while !rest.is_empty() && offset < total {
+            let end = bar_end(bin, bins, total);
+            let count = (end - offset).min(rest.len());
+            peak = rest[..count].iter().fold(peak, |p, x| p.max(x.abs()));
+            offset += count;
+            rest = &rest[count..];
+            bars[bin] = 0.08 + f64::from(peak.min(1.0)) * 0.88;
+            if offset == end {
+                peak = 0.0;
+                bin += 1;
+            }
+        }
+        samples.clear();
+    }
+    if offset == 0 {
+        bars.fill(0.12);
     }
     Ok(bars)
 }
 
-/// Playback controller managing `symphonia` decoding + `cpal` audio output with millisecond seek and speed control.
-pub struct PlayerController {
-    emitter: EventEmitter,
-    waveform_cache: Mutex<HashMap<PathBuf, Vec<f64>>>,
-    active: Mutex<Option<ActivePlayback>>,
-    play_gen: AtomicU64,
-    volume_bits: Arc<AtomicU64>,
+#[derive(Default)]
+struct Output {
+    samples: VecDeque<f32>,
+    // Fractional source frame within the unconsumed queue.
+    cursor: f64,
+    position: f64,
+    speed: f64,
+    paused: bool,
+    first_buffer: bool,
+    eof: bool,
+}
+
+impl Output {
+    fn render(&mut self, step: f64, gain: f32) -> f32 {
+        let index = self.cursor as usize;
+        let Some(&a) = self.samples.get(index) else {
+            return 0.0;
+        };
+        let b = self.samples.get(index + 1).copied().unwrap_or(a);
+        let fraction = self.cursor.fract() as f32;
+        self.cursor += step;
+        self.position += step;
+        ((a + (b - a) * fraction) * gain).clamp(-1.0, 1.0)
+    }
+
+    fn discard_consumed(&mut self) {
+        let count = (self.cursor as usize).min(self.samples.len());
+        self.samples.drain(..count);
+        self.cursor -= count as f64;
+    }
+}
+
+struct PlayOptions {
+    speed: f64,
+    paused: bool,
+    request_id: Option<i64>,
+}
+
+struct Playback {
+    request_id: Option<i64>,
+    reader: AudioReader,
+    output: Arc<Mutex<Output>>,
+    scratch: Vec<f32>,
+    total_ms: i64,
+    last_tick: Instant,
+    stopped: bool,
+}
+
+impl Playback {
+    // Preload on the caller, then refill on the worker, always outside the device lock.
+    fn refill(&mut self) -> Result<()> {
+        let (ready, eof) = {
+            let out = self.output.lock().unwrap();
+            (out.samples.len(), out.eof)
+        };
+        let target = self.reader.sample_rate as usize / 4;
+        if eof || ready > target {
+            return Ok(());
+        }
+        self.scratch.clear();
+        while ready + self.scratch.len() <= target && self.reader.append(&mut self.scratch)? {}
+        let mut out = self.output.lock().unwrap();
+        out.eof = ready + self.scratch.len() <= target;
+        out.samples.extend(self.scratch.drain(..));
+        Ok(())
+    }
+
+    fn progress(&self, session_id: &str, emitter: &EventEmitter, initial: bool) {
+        let out = self.output.lock().unwrap();
+        // The first event acknowledges the precise start, even if the device
+        // has already requested a buffer by the time its stream starts.
+        let frame = if initial && !self.stopped {
+            self.reader.target as f64
+        } else {
+            out.position
+        };
+        let position = (frame * 1000.0 / self.reader.sample_rate as f64).round() as i64;
+        let event = PlaybackProgressEvent {
+            request_id: self.request_id,
+            session_id: session_id.to_owned(),
+            current_ms: position.clamp(0, self.total_ms),
+            duration_ms: self.total_ms,
+            is_playing: !out.paused && !self.stopped,
+        };
+        drop(out);
+        emit(emitter, "playback_progress", event);
+    }
 }
 
 struct ActivePlayback {
     session_id: String,
-    audio_path: PathBuf,
-    duration_ms: i64,
-    rate_bits: Arc<AtomicU64>,
-    paused: Arc<AtomicBool>,
-    stopped: Arc<AtomicBool>,
-    current_ms_atomic: Arc<AtomicU64>,
-    join: Option<JoinHandle<()>>,
+    path: PathBuf,
+    state: Arc<Mutex<Playback>>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl ActivePlayback {
-    fn stop_and_join(&mut self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
+    fn wake(&self) {
+        if let Some(worker) = &self.worker {
+            worker.thread().unpark();
         }
     }
 }
 
 impl Drop for ActivePlayback {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::SeqCst);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.stopped = true;
+            state.output.lock().unwrap().paused = true;
+        }
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
     }
 }
 
+// A replacement may preserve both duration and mtime. Include file identity
+// and change time where available. Version changes invalidate old bin rules.
+fn waveform_stamp(meta: &std::fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "1:{}:{}:{}:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        format!(
+            "1:{}:{:?}:{:?}",
+            meta.len(),
+            meta.modified().ok(),
+            meta.created().ok()
+        )
+    }
+}
+
+struct Waveform {
+    stamp: String,
+    bars: Vec<f64>,
+}
+
+pub struct PlayerController {
+    emitter: EventEmitter,
+    waveform_cache: Mutex<HashMap<PathBuf, Waveform>>,
+    active: Mutex<Option<ActivePlayback>>,
+    volume_bits: Arc<AtomicU64>,
+}
+
 impl PlayerController {
-    /// Creates a new playback controller.
     pub fn new(emitter: EventEmitter) -> Self {
         Self {
             emitter,
             waveform_cache: Mutex::new(HashMap::new()),
             active: Mutex::new(None),
-            play_gen: AtomicU64::new(0),
             volume_bits: Arc::new(AtomicU64::new(1.0_f64.to_bits())),
         }
     }
 
-    /// Returns cached or freshly computed waveform amplitude bars for `audio_path`.
-    pub fn waveform(&self, audio_path: &Path, bins: usize) -> Result<Vec<f64>> {
-        {
-            let cache = self.waveform_cache.lock().unwrap();
-            if let Some(bars) = cache.get(audio_path)
-                && bars.len() == bins
-            {
-                return Ok(bars.clone());
-            }
-        }
-        let bars = compute_waveform(audio_path, bins)?;
-        self.waveform_cache
+    pub fn waveform(&self, path: &Path, bins: usize) -> Result<Vec<f64>> {
+        self.archive_waveform(path, bins, None)
+    }
+
+    pub fn archive_waveform(
+        &self,
+        path: &Path,
+        bins: usize,
+        session: Option<(&Database, &str)>,
+    ) -> Result<Vec<f64>> {
+        let meta = path.metadata()?;
+        let stamp = waveform_stamp(&meta);
+        if let Some(cached) = self
+            .waveform_cache
             .lock()
             .unwrap()
-            .insert(audio_path.to_path_buf(), bars.clone());
+            .get(path)
+            .filter(|w| w.stamp == stamp && w.bars.len() == bins)
+        {
+            return Ok(cached.bars.clone());
+        }
+        let bars = if let Some((db, id)) = session
+            && bins == preview::BINS
+        {
+            match preview::read(path) {
+                Some(bars) => bars,
+                None => db.cached_peaks(id, &stamp, bins, || decode_waveform(path, bins))?,
+            }
+        } else {
+            compute_waveform(path, bins)?
+        };
+        let mut cache = self.waveform_cache.lock().unwrap();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_owned(),
+            Waveform {
+                stamp,
+                bars: bars.clone(),
+            },
+        );
         Ok(bars)
     }
 
-    /// Starts (or restarts) playback for `session_id` at `start_ms` and `rate`.
     pub fn play(
         &self,
         session_id: String,
-        audio_path: PathBuf,
+        path: PathBuf,
         start_ms: i64,
-        duration_hint_ms: i64,
+        hint_ms: i64,
         rate: f64,
     ) -> Result<()> {
-        let play_id = self.play_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        self.stop_active_only(false);
+        self.play_with_request(session_id, path, start_ms, hint_ms, rate, None)
+    }
 
-        let decoded = decode_audio_from(&audio_path, start_ms)?;
-        if self.play_gen.load(Ordering::SeqCst) != play_id {
-            return Ok(());
+    pub(crate) fn play_with_request(
+        &self,
+        session_id: String,
+        path: PathBuf,
+        start_ms: i64,
+        hint_ms: i64,
+        rate: f64,
+        request_id: Option<i64>,
+    ) -> Result<()> {
+        self.start(
+            &mut self.active.lock().unwrap(),
+            session_id,
+            path,
+            start_ms,
+            hint_ms,
+            PlayOptions {
+                speed: speed(rate),
+                paused: false,
+                request_id,
+            },
+        )
+    }
+
+    fn start(
+        &self,
+        active: &mut Option<ActivePlayback>,
+        session_id: String,
+        path: PathBuf,
+        start_ms: i64,
+        hint_ms: i64,
+        PlayOptions {
+            speed,
+            paused,
+            request_id,
+        }: PlayOptions,
+    ) -> Result<()> {
+        let reader = AudioReader::open(&path, start_ms)?;
+        let total_ms = reader.duration_ms().unwrap_or_else(|| hint_ms.max(1000));
+        let mut next = Playback {
+            request_id,
+            output: Arc::new(Mutex::new(Output {
+                position: reader.target as f64,
+                speed,
+                paused,
+                first_buffer: true,
+                ..Default::default()
+            })),
+            reader,
+            scratch: Vec::new(),
+            total_ms,
+            last_tick: Instant::now(),
+            stopped: false,
+        };
+        next.refill()?;
+        if let Some(old) = active.as_ref()
+            && old.session_id == session_id
+            && old.path == path
+        {
+            let mut state = old.state.lock().unwrap();
+            if !state.stopped && state.reader.sample_rate == next.reader.sample_rate {
+                // Replace the queue in one operation, retaining the live device stream.
+                std::mem::swap(
+                    &mut *state.output.lock().unwrap(),
+                    &mut *next.output.lock().unwrap(),
+                );
+                let was_paused = next.output.lock().unwrap().paused;
+                next.output = state.output.clone();
+                *state = next;
+                state.progress(&session_id, &self.emitter, true);
+                if was_paused {
+                    old.wake();
+                }
+                return Ok(());
+            }
         }
-
-        let total_ms = decoded.duration_ms.max(duration_hint_ms).max(1000);
-        let safe_start = start_ms.clamp(0, total_ms);
-
-        let mut guard = self.active.lock().unwrap();
-        if self.play_gen.load(Ordering::SeqCst) != play_id {
-            return Ok(());
-        }
-        if let Some(mut old) = guard.take() {
-            old.stop_and_join();
-        }
-
-        let rate_bits = Arc::new(AtomicU64::new(rate.clamp(0.5, 3.0).to_bits()));
-        let paused = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::new(AtomicBool::new(false));
-        let current_ms_atomic = Arc::new(AtomicU64::new(safe_start as u64));
-
+        drop(active.take());
+        let state = Arc::new(Mutex::new(next));
+        let playback = state.clone();
+        let volume = self.volume_bits.clone();
+        let id = session_id.clone();
         let emitter = self.emitter.clone();
-        let sid = session_id.clone();
-        let path_clone = audio_path.clone();
-        let paused_c = paused.clone();
-        let stopped_c = stopped.clone();
-        let rate_c = rate_bits.clone();
-        let volume_c = self.volume_bits.clone();
-        let cur_c = current_ms_atomic.clone();
-
-        let join = thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("echo-player".to_owned())
             .spawn(move || {
-                run_playback_loop(
-                    sid, decoded, safe_start, total_ms, rate_c, volume_c, paused_c, stopped_c,
-                    cur_c, emitter,
-                );
+                let (output, rate) = {
+                    let p = playback.lock().unwrap();
+                    (p.output.clone(), p.reader.sample_rate)
+                };
+                let stream = open_output(output, rate, volume);
+                let mut first = true;
+                loop {
+                    let paused = {
+                        let mut p = playback.lock().unwrap();
+                        if p.stopped {
+                            break;
+                        }
+                        if let Err(error) = p.refill() {
+                            log::warn!("playback decode failed: {error}");
+                            p.stopped = true;
+                        }
+                        let now = Instant::now();
+                        let (paused, ended) = {
+                            let mut out = p.output.lock().unwrap();
+                            if !first && stream.is_none() && !out.paused {
+                                let elapsed = now.duration_since(p.last_tick).as_secs_f64();
+                                let advance = elapsed * rate as f64 * out.speed;
+                                out.position += advance;
+                                out.cursor += advance;
+                                out.discard_consumed();
+                            }
+                            (out.paused, out.eof && out.samples.is_empty())
+                        };
+                        p.last_tick = now;
+                        if ended {
+                            p.stopped = true;
+                            p.output.lock().unwrap().position =
+                                p.total_ms as f64 * rate as f64 / 1000.0;
+                        }
+                        if first || !paused || p.stopped {
+                            p.progress(&id, &emitter, first);
+                        }
+                        if p.stopped {
+                            break;
+                        }
+                        first = false;
+                        paused
+                    };
+                    if paused {
+                        // Resume, replacement and Drop all signal this thread.
+                        thread::park();
+                    } else {
+                        thread::park_timeout(Duration::from_millis(40));
+                    }
+                }
             })?;
-
-        *guard = Some(ActivePlayback {
+        *active = Some(ActivePlayback {
             session_id,
-            audio_path: path_clone,
-            duration_ms: total_ms,
-            rate_bits,
-            paused,
-            stopped,
-            current_ms_atomic,
-            join: Some(join),
+            path,
+            state,
+            worker: Some(worker),
         });
-
         Ok(())
     }
 
-    /// Pauses active playback.
+    fn set_paused(&self, paused: bool) {
+        if let Some(active) = self.active.lock().unwrap().as_ref() {
+            let mut state = active.state.lock().unwrap();
+            state.output.lock().unwrap().paused = paused;
+            state.last_tick = Instant::now();
+            state.progress(&active.session_id, &self.emitter, false);
+            active.wake();
+        }
+    }
+
     pub fn pause(&self) {
-        let guard = self.active.lock().unwrap();
-        if let Some(active) = guard.as_ref() {
-            active.paused.store(true, Ordering::SeqCst);
-            let cur = active.current_ms_atomic.load(Ordering::Relaxed) as i64;
-            emit_playback_progress(
-                &self.emitter,
-                &active.session_id,
-                cur,
-                active.duration_ms,
-                false,
-            );
-        }
+        self.set_paused(true);
     }
-
-    /// Resumes paused playback.
     pub fn resume(&self) {
-        let guard = self.active.lock().unwrap();
-        if let Some(active) = guard.as_ref() {
-            active.paused.store(false, Ordering::SeqCst);
-            let cur = active.current_ms_atomic.load(Ordering::Relaxed) as i64;
-            emit_playback_progress(
-                &self.emitter,
-                &active.session_id,
-                cur,
-                active.duration_ms,
-                true,
-            );
-        }
+        self.set_paused(false);
     }
 
-    /// Seeks the active playback session to `target_ms`.
     pub fn seek(&self, target_ms: i64) -> Result<()> {
-        let snapshot = {
-            let guard = self.active.lock().unwrap();
-            guard.as_ref().map(|a| {
+        let mut guard = self.active.lock().unwrap();
+        if let Some(active) = guard.as_ref() {
+            let (duration, options) = {
+                let state = active.state.lock().unwrap();
+                let output = state.output.lock().unwrap();
                 (
-                    a.session_id.clone(),
-                    a.audio_path.clone(),
-                    a.duration_ms,
-                    f64::from_bits(a.rate_bits.load(Ordering::Relaxed)),
-                    a.paused.load(Ordering::Relaxed),
+                    state.total_ms,
+                    PlayOptions {
+                        speed: output.speed,
+                        paused: output.paused,
+                        request_id: state.request_id,
+                    },
                 )
-            })
-        };
-        if let Some((sid, path, dur, rate, was_paused)) = snapshot {
-            self.play(sid, path, target_ms, dur, rate)?;
-            if was_paused {
-                self.pause();
-            }
+            };
+            let id = active.session_id.clone();
+            let path = active.path.clone();
+            self.start(&mut guard, id, path, target_ms, duration, options)?;
         }
         Ok(())
     }
 
-    /// Updates playback speed (`0.75x..2.0x`).
     pub fn set_rate(&self, rate: f64) {
-        let clamped = rate.clamp(0.5, 3.0);
-        let guard = self.active.lock().unwrap();
-        if let Some(active) = guard.as_ref() {
-            active.rate_bits.store(clamped.to_bits(), Ordering::SeqCst);
+        if let Some(active) = self.active.lock().unwrap().as_ref() {
+            active.state.lock().unwrap().output.lock().unwrap().speed = speed(rate);
         }
     }
 
-    /// Updates playback output gain (`0.0..=1.5`), taking effect immediately for active streams.
     pub fn set_volume(&self, volume: f64) {
-        let clamped = volume.clamp(0.0, 1.5);
-        self.volume_bits.store(clamped.to_bits(), Ordering::SeqCst);
-    }
-
-    /// Returns the current playback output gain (`0.0..=1.5`).
-    pub fn volume(&self) -> f64 {
-        f64::from_bits(self.volume_bits.load(Ordering::SeqCst)).clamp(0.0, 1.5)
-    }
-
-    /// Stops playback immediately.
-    pub fn stop(&self) {
-        self.play_gen.fetch_add(1, Ordering::SeqCst);
-        self.stop_active_only(true);
-    }
-
-    fn stop_active_only(&self, emit_stopped: bool) {
-        let mut guard = self.active.lock().unwrap();
-        if let Some(mut active) = guard.take() {
-            let cur = active.current_ms_atomic.load(Ordering::Relaxed) as i64;
-            let sid = active.session_id.clone();
-            let dur = active.duration_ms;
-            active.stop_and_join();
-            if emit_stopped {
-                emit_playback_progress(&self.emitter, &sid, cur, dur, false);
-            }
-        }
-    }
-}
-
-fn emit_playback_progress(
-    emitter: &EventEmitter,
-    session_id: &str,
-    current_ms: i64,
-    duration_ms: i64,
-    is_playing: bool,
-) {
-    let ev = PlaybackProgressEvent {
-        session_id: session_id.to_owned(),
-        current_ms,
-        duration_ms,
-        is_playing,
-    };
-    if let Ok(json) = serde_json::to_string(&ev) {
-        emitter(NativeEvent {
-            topic: "playback_progress",
-            json,
-        });
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_playback_loop(
-    session_id: String,
-    decoded: DecodedAudio,
-    start_ms: i64,
-    total_ms: i64,
-    rate_bits: Arc<AtomicU64>,
-    volume_bits: Arc<AtomicU64>,
-    paused: Arc<AtomicBool>,
-    stopped: Arc<AtomicBool>,
-    current_ms_atomic: Arc<AtomicU64>,
-    emitter: EventEmitter,
-) {
-    let samples = Arc::new(decoded.samples);
-    let src_rate = decoded.sample_rate.max(1) as f64;
-    let finished = Arc::new(AtomicBool::new(false));
-
-    let pos_cursor = Arc::new(Mutex::new(0.0_f64));
-
-    let cpal_stream = try_open_cpal_output(
-        samples.clone(),
-        src_rate,
-        rate_bits.clone(),
-        volume_bits,
-        paused.clone(),
-        stopped.clone(),
-        finished.clone(),
-        pos_cursor.clone(),
-    );
-
-    let has_hardware_audio = cpal_stream.is_some();
-    emit_playback_progress(&emitter, &session_id, start_ms, total_ms, true);
-
-    let mut virtual_elapsed_ms = start_ms as f64;
-    let mut last_tick = Instant::now();
-
-    loop {
-        if stopped.load(Ordering::Relaxed) {
-            break;
-        }
-        thread::sleep(Duration::from_millis(40));
-
-        let dt_ms = last_tick.elapsed().as_secs_f64() * 1000.0;
-        last_tick = Instant::now();
-        let is_paused = paused.load(Ordering::Relaxed);
-
-        let cur_ms = if has_hardware_audio {
-            let pos = *pos_cursor.lock().unwrap();
-            let offset_ms = (pos / src_rate) * 1000.0;
-            ((start_ms as f64) + offset_ms).round() as i64
+        let volume = if volume.is_nan() {
+            0.0
         } else {
-            if !is_paused {
-                let rate = f64::from_bits(rate_bits.load(Ordering::Relaxed));
-                virtual_elapsed_ms += dt_ms * rate;
-            }
-            virtual_elapsed_ms.round() as i64
+            volume.clamp(0.0, 1.5)
         };
-
-        let clamped_ms = cur_ms.clamp(0, total_ms);
-        current_ms_atomic.store(clamped_ms as u64, Ordering::Relaxed);
-
-        if finished.load(Ordering::Relaxed) || clamped_ms >= total_ms {
-            if stopped.load(Ordering::Relaxed) {
-                break;
-            }
-            current_ms_atomic.store(total_ms as u64, Ordering::Relaxed);
-            emit_playback_progress(&emitter, &session_id, total_ms, total_ms, false);
-            break;
-        }
-
-        if !is_paused && !stopped.load(Ordering::Relaxed) {
-            emit_playback_progress(&emitter, &session_id, clamped_ms, total_ms, true);
-        }
+        self.volume_bits.store(volume.to_bits(), Ordering::Relaxed);
     }
 
-    drop(cpal_stream);
+    pub fn volume(&self) -> f64 {
+        f64::from_bits(self.volume_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn stop(&self) {
+        let mut guard = self.active.lock().unwrap();
+        if let Some(active) = guard.take() {
+            {
+                let mut state = active.state.lock().unwrap();
+                state.stopped = true;
+                state.progress(&active.session_id, &self.emitter, false);
+            }
+            drop(active);
+        }
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_open_cpal_output(
-    samples: Arc<Vec<f32>>,
-    src_rate: f64,
-    rate_bits: Arc<AtomicU64>,
-    volume_bits: Arc<AtomicU64>,
-    paused: Arc<AtomicBool>,
-    stopped: Arc<AtomicBool>,
-    finished: Arc<AtomicBool>,
-    pos_cursor: Arc<Mutex<f64>>,
-) -> Option<cpal::Stream> {
-    let host = cpal::default_host();
-    let device = host.default_output_device()?;
-    let supported = device.default_output_config().ok()?;
-    let out_rate = f64::from(supported.sample_rate());
-    let out_channels = supported.channels() as usize;
-    let sample_format = supported.sample_format();
-    let config: cpal::StreamConfig = supported.into();
-
-    let fill_buffer = move |out_len: usize, write_sample: &mut dyn FnMut(usize, f32)| {
-        if stopped.load(Ordering::Relaxed) || paused.load(Ordering::Relaxed) || samples.is_empty() {
-            for i in 0..out_len {
-                write_sample(i, 0.0);
-            }
-            if samples.is_empty() {
-                finished.store(true, Ordering::Relaxed);
-            }
-            return;
-        }
-
-        let speed = f64::from_bits(rate_bits.load(Ordering::Relaxed)).clamp(0.5, 3.0);
-        let gain = f64::from_bits(volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.5) as f32;
-        let step = (src_rate * speed) / out_rate;
-        let mut pos = pos_cursor.lock().unwrap();
-        let frames = out_len / out_channels.max(1);
-        for f in 0..frames {
-            let idx = pos.floor() as usize;
-            let sample = if idx >= samples.len() {
-                finished.store(true, Ordering::Relaxed);
-                0.0
-            } else {
-                let s0 = samples[idx];
-                let s1 = samples.get(idx + 1).copied().unwrap_or(s0);
-                let frac = (*pos - (idx as f64)) as f32;
-                *pos += step;
-                ((s0 + (s1 - s0) * frac) * gain).clamp(-1.0, 1.0)
-            };
-            for ch in 0..out_channels {
-                write_sample(f * out_channels + ch, sample);
-            }
-        }
-    };
-
-    let err_fn = |err| log::warn!("cpal output stream error: {err}");
-    let stream = match sample_format {
-        cpal::SampleFormat::F32 => {
-            let f = fill_buffer;
-            device
-                .build_output_stream(
-                    config,
-                    move |data: &mut [f32], _| {
-                        f(data.len(), &mut |i, s| data[i] = s);
-                    },
-                    err_fn,
-                    None,
-                )
-                .ok()?
-        }
-        cpal::SampleFormat::I16 => {
-            let f = fill_buffer;
-            device
-                .build_output_stream(
-                    config,
-                    move |data: &mut [i16], _| {
-                        f(data.len(), &mut |i, s| {
-                            data[i] = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
-                        });
-                    },
-                    err_fn,
-                    None,
-                )
-                .ok()?
-        }
-        cpal::SampleFormat::U16 => {
-            let f = fill_buffer;
-            device
-                .build_output_stream(
-                    config,
-                    move |data: &mut [u16], _| {
-                        f(data.len(), &mut |i, s| {
-                            data[i] = ((s.clamp(-1.0, 1.0) * 32767.0) + 32768.0) as u16;
-                        });
-                    },
-                    err_fn,
-                    None,
-                )
-                .ok()?
-        }
-        _ => return None,
-    };
-
-    if stream.play().is_ok() {
-        Some(stream)
+fn speed(rate: f64) -> f64 {
+    if rate.is_nan() {
+        1.0
     } else {
-        None
+        rate.clamp(0.5, 3.0)
     }
 }
+
+fn open_output(
+    output: Arc<Mutex<Output>>,
+    rate: u32,
+    volume: Arc<AtomicU64>,
+) -> Option<cpal::Stream> {
+    let device = cpal::default_host().default_output_device()?;
+    let supported = device.default_output_config().ok()?;
+    let config = supported.config();
+    let channels = usize::from(config.channels);
+    let ratio = f64::from(rate) / f64::from(config.sample_rate);
+    let make = |format| match format {
+        cpal::SampleFormat::F32 => build::<f32>(&device, config, output, volume, ratio, channels),
+        cpal::SampleFormat::I16 => build::<i16>(&device, config, output, volume, ratio, channels),
+        cpal::SampleFormat::U16 => build::<u16>(&device, config, output, volume, ratio, channels),
+        _ => None,
+    };
+    let stream = make(supported.sample_format())?;
+    stream.play().ok()?;
+    Some(stream)
+}
+
+fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    output: Arc<Mutex<Output>>,
+    volume: Arc<AtomicU64>,
+    ratio: f64,
+    channels: usize,
+) -> Option<cpal::Stream> {
+    let worker = thread::current();
+    device
+        .build_output_stream(
+            config,
+            move |dst: &mut [T], _| {
+                let Ok(mut out) = output.try_lock() else {
+                    return dst.fill(T::EQUILIBRIUM);
+                };
+                if out.paused {
+                    return dst.fill(T::EQUILIBRIUM);
+                }
+                let step = ratio * out.speed;
+                let gain = f64::from_bits(volume.load(Ordering::Relaxed)) as f32;
+                for frame in dst.chunks_mut(channels) {
+                    frame.fill(T::from_sample(out.render(step, gain)));
+                }
+                out.discard_consumed();
+                // Publish the first real cursor advance without waiting for the
+                // 40 ms UI timer. Keep serialization and events off the callback.
+                if std::mem::take(&mut out.first_buffer) {
+                    drop(out);
+                    worker.unpark();
+                }
+            },
+            |err| log::warn!("cpal output stream error: {err}"),
+            None,
+        )
+        .ok()
+}
+
+#[cfg(test)]
+mod properties;

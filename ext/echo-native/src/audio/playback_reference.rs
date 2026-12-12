@@ -1,61 +1,82 @@
-use std::collections::VecDeque;
-
 use anyhow::Result;
 use rtrb::Consumer;
 
-use super::resampler::TARGET_SAMPLE_RATE;
+use super::resampler::{TARGET_SAMPLE_RATE, f32_to_i16};
 
 pub(super) enum PlaybackReference {
     #[cfg(target_os = "linux")]
     Monitor(super::linux_monitor::MonitorCapture),
-    Buffered(PlaybackBuffer),
+    Buffered(Consumer<f32>),
+}
+
+/// Discard a stale prefix, consume at most one mic callback, and keep at
+/// most 20 ms of clock skew. A pause consumes and discards the entire queue.
+pub(super) fn reference_window(available: usize, limit: Option<usize>) -> std::ops::Range<usize> {
+    let retain = limit.map_or(0, |n| n.saturating_add(TARGET_SAMPLE_RATE as usize / 50));
+    let skip = available.saturating_sub(retain);
+    skip..skip + limit.unwrap_or(0).min(available - skip)
 }
 
 impl PlaybackReference {
     pub(super) fn read(&mut self, limit: Option<usize>) -> Result<Vec<i16>> {
-        match self {
+        let input = match self {
             #[cfg(target_os = "linux")]
-            Self::Monitor(monitor) => Ok(monitor.read(limit)?.to_vec()),
-            Self::Buffered(buffer) => Ok(buffer.read(limit)),
-        }
-    }
-}
-
-pub(super) struct PlaybackBuffer {
-    input: Consumer<f32>,
-    pending: VecDeque<i16>,
-}
-
-impl PlaybackBuffer {
-    pub(super) fn new(input: Consumer<f32>) -> Self {
-        Self {
-            input,
-            pending: VecDeque::new(),
-        }
-    }
-
-    fn read(&mut self, limit: Option<usize>) -> Vec<i16> {
-        let available = self.input.slots();
-        let Some(limit) = limit else {
-            for _ in 0..available {
-                let _ = self.input.pop();
-            }
-            self.pending.clear();
-            return Vec::new();
+            Self::Monitor(monitor) => return Ok(monitor.read(limit)?.to_vec()),
+            Self::Buffered(input) => input,
         };
+        let window = reference_window(input.slots(), limit);
+        if window.start > 0 {
+            input.read_chunk(window.start)?.commit_all();
+        }
+        let count = window.len();
+        let chunk = input.read_chunk(count)?;
+        let (head, tail) = chunk.as_slices();
+        let mut pcm = Vec::with_capacity(count);
+        f32_to_i16(head, &mut pcm);
+        f32_to_i16(tail, &mut pcm);
+        chunk.commit_all();
+        Ok(pcm)
+    }
+}
 
-        self.pending.extend((0..available).map_while(|_| {
-            self.input
-                .pop()
-                .ok()
-                .map(|sample| (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16)
-        }));
-        // Independent hardware clocks can leave an old playback backlog.
-        // Keep up to 20 ms of excess instead of accumulating reference delay.
-        let max_backlog = limit + TARGET_SAMPLE_RATE as usize / 50;
-        let excess = self.pending.len().saturating_sub(max_backlog);
-        self.pending.drain(..excess);
-        let count = limit.min(self.pending.len());
-        self.pending.drain(..count).collect()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::collections::VecDeque;
+
+    proptest! {
+        #[test]
+        fn callback_skew_wraps_and_pause_match_a_fifo(
+            actions in prop::collection::vec((0..860usize,proptest::option::of(0..750usize)),1..34)
+        ) {
+            let (mut producer, consumer) = rtrb::RingBuffer::new(1200);
+            let mut reference = PlaybackReference::Buffered(consumer);
+            let mut expected = VecDeque::new();
+            let mut seq = 0i16;
+            for (n, limit) in actions {
+                let block = (0..n)
+                    .map(|_| {
+                        seq = seq.wrapping_add(1);
+                        expected.push_back(seq);
+                        f32::from(seq) / 32767.0
+                    })
+                    .collect::<Vec<_>>();
+                producer.push_entire_slice(&block).unwrap();
+                let Some(count) = limit else {
+                    prop_assert!(reference.read(None).unwrap().is_empty());
+                    expected.clear();
+                    continue;
+                };
+                while expected.len() > count + 320 {
+                    expected.pop_front();
+                }
+                let next = expected
+                    .drain(..count.min(expected.len()))
+                    .collect::<Vec<_>>();
+                prop_assert_eq!(reference.read(limit).unwrap(), next);
+                prop_assert!(expected.len() <= 320);
+            }
+        }
     }
 }

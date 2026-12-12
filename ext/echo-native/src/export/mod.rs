@@ -1,5 +1,6 @@
 //! Session transcript export formatting for Markdown, SRT, and plain text.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
@@ -18,12 +19,7 @@ pub fn format_hms(ms: i64) -> String {
 
 /// Formats milliseconds as SRT timestamp `HH:MM:SS,mmm`.
 pub fn format_srt_time(ms: i64) -> String {
-    let safe = ms.max(0);
-    let h = safe / 3_600_000;
-    let m = (safe % 3_600_000) / 60_000;
-    let s = (safe % 60_000) / 1000;
-    let milli = safe % 1000;
-    format!("{h:02}:{m:02}:{s:02},{milli:03}")
+    format!("{},{:03}", format_hms(ms), ms.max(0) % 1000)
 }
 
 /// Formats a Unix millisecond timestamp as `YYYY-MM-DD HH:MM UTC`.
@@ -58,54 +54,56 @@ pub fn format_export(
     format: &str,
 ) -> Result<ExportPreviewDto> {
     let norm = format.trim().to_ascii_lowercase();
-    let content = match norm.as_str() {
+    let mut content = String::new();
+    let kind = match norm.as_str() {
         "md" | "markdown" => {
-            let source_label = match session.source_type.as_str() {
+            let source = match session.source_type.as_str() {
                 "mixed" => "系统音频 + 麦克风",
                 "system" => "系统音频",
                 _ => "麦克风",
             };
-            let mut lines = vec![
-                format!("# {}", session.title),
-                String::new(),
-                format!("- 时间：{}", format_started_label(session.started_at)),
-                format!("- 音源：{source_label}"),
-                format!("- 格式：{} / {}", session.codec, session.asr_provider),
-                String::new(),
-            ];
-            for seg in segments {
-                let mark = if seg.is_bookmarked { " [书签]" } else { "" };
-                lines.push(format!(
-                    "- **[{}]**{} {}",
-                    format_hms(seg.start_ms),
-                    mark,
-                    seg.text
-                ));
-            }
-            lines.join("\n")
+            writeln!(
+                content,
+                "# {}\n\n- 时间：{}\n- 音源：{source}\n- 格式：{} / {}",
+                session.title,
+                format_started_label(session.started_at),
+                session.codec,
+                session.asr_provider
+            )?;
+            "md"
         }
-        "srt" => segments
-            .iter()
-            .enumerate()
-            .map(|(idx, seg)| {
-                format!(
-                    "{}\n{} --> {}\n{}\n",
-                    idx + 1,
-                    format_srt_time(seg.start_ms),
-                    format_srt_time(seg.end_ms.max(seg.start_ms + 500)),
-                    seg.text
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        "txt" | "text" => segments
-            .iter()
-            .map(|seg| format!("[{}] {}", format_hms(seg.start_ms), seg.text))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        "txt" | "text" => "txt",
+        "srt" => "srt",
         other => bail!("unsupported export format: {other}"),
     };
-
+    for (i, seg) in segments.iter().enumerate() {
+        if i > 0 || kind == "md" {
+            content.push('\n');
+        }
+        match kind {
+            "md" => {
+                let mark = if seg.is_bookmarked { " [书签]" } else { "" };
+                write!(
+                    content,
+                    "- **[{}]**{mark} {}",
+                    format_hms(seg.start_ms),
+                    seg.text
+                )?;
+            }
+            "srt" => {
+                let end = seg.end_ms.max(seg.start_ms.saturating_add(500));
+                writeln!(
+                    content,
+                    "{}\n{} --> {}\n{}",
+                    i + 1,
+                    format_srt_time(seg.start_ms),
+                    format_srt_time(end),
+                    seg.text
+                )?;
+            }
+            _ => write!(content, "[{}] {}", format_hms(seg.start_ms), seg.text)?,
+        }
+    }
     let char_count = content.chars().count() as u32;
     let segment_count = segments.len() as u32;
     Ok(ExportPreviewDto {

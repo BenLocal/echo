@@ -1,7 +1,7 @@
 use alsa::pcm::{Access, Format, HwParams, PCM, State};
 use alsa::{Direction, ValueOr};
 
-use super::resampler::TARGET_SAMPLE_RATE;
+use super::{playback_reference::reference_window, resampler::TARGET_SAMPLE_RATE};
 
 // ALSA's PulseAudio plugin can open a named source when CPAL only lists `pulse`.
 const DEFAULT_MONITOR: &str = "pulse:DEVICE=@DEFAULT_MONITOR@";
@@ -42,13 +42,14 @@ impl MonitorCapture {
             self.pcm.start()?;
         }
         let available = self.pcm.avail_update()?.max(0) as usize;
-        let frames = limit.map_or(available, |limit| available.min(limit));
+        let window = reference_window(available, limit);
+        let frames = window.end;
         if frames == 0 {
             return Ok(&[]);
         }
 
         self.samples.resize(frames, 0);
         let count = self.pcm.io_i16()?.readi(&mut self.samples)?;
-        Ok(&self.samples[..count])
+        Ok(&self.samples[window.start.min(count)..count])
     }
 }

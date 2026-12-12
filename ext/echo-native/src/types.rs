@@ -158,6 +158,14 @@ pub struct SearchHitDto {
     pub is_bookmarked: bool,
 }
 
+/// Sidebar and transcript results from the same SQLite read transaction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsObject)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivePage {
+    pub sessions: Vec<SessionSummary>,
+    pub hits: Vec<SearchHitDto>,
+}
+
 /// Available audio capture device reported by `cpal`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsObject)]
 #[serde(rename_all = "camelCase")]
@@ -293,7 +301,7 @@ pub struct InitResultDto {
 }
 
 /// Parameters for starting a new recording session.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsObject)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsObject)]
 #[serde(rename_all = "camelCase")]
 pub struct StartSessionRequest {
     /// Optional custom session title; auto-generated from current time when omitted.
@@ -326,59 +334,38 @@ pub struct StartSessionRequest {
     pub simulate_input: Option<bool>,
 }
 
-/// Internal native event pushed across `async_channel` to subscribed TSX listeners.
-#[derive(Debug, Clone, Serialize)]
-#[serde(untagged)]
-pub enum NativeEventPayload {
-    /// Real-time input audio RMS level (~20Hz).
-    AudioLevel {
-        /// Normalized RMS level `[0.0, 1.0]`.
-        level: f64,
-        /// Elapsed recording duration in milliseconds.
-        elapsed_ms: i64,
-    },
-    /// Unfinalized interim ASR update (`is_final = false`).
-    TranscriptInterim {
-        /// Stable utterance ID for in-place text correction.
-        utterance_id: String,
-        /// Session ID.
-        session_id: String,
-        /// Interim transcript text.
-        text: String,
-        /// Start offset in milliseconds.
-        start_ms: i64,
-        /// End offset in milliseconds.
-        end_ms: i64,
-        /// Always `false` for interim events.
-        is_final: bool,
-    },
-    /// Finalized transcript segment persisted to SQLite (`is_final = true`).
-    TranscriptFinal {
-        /// Utterance ID being finalized.
-        utterance_id: String,
-        /// Persisted segment DTO.
-        segment: SegmentDto,
-    },
-    /// Session recording state transition.
-    SessionState {
-        /// Session ID.
-        session_id: String,
-        /// State (`"recording"`, `"paused"`, `"stopped"`, or `"error"`).
-        state: String,
-        /// Optional diagnostic message.
-        message: Option<String>,
-    },
-    /// Real-time audio playback cursor update (~20Hz).
-    PlaybackProgress {
-        /// Session ID being played.
-        session_id: String,
-        /// Current playhead offset in milliseconds.
-        current_ms: i64,
-        /// Total session audio duration in milliseconds.
-        duration_ms: i64,
-        /// Whether audio is actively playing.
-        is_playing: bool,
-    },
+impl StartSessionRequest {
+    pub(crate) fn with_defaults(mut self, cfg: AppConfig, optional: Option<&str>) -> Self {
+        self.source_type.get_or_insert(cfg.input_source);
+        self.mic_device.get_or_insert(cfg.mic_device);
+        self.mic_noise_suppression
+            .get_or_insert(cfg.mic_noise_suppression);
+        self.echo_cancellation = self.echo_cancellation.or(cfg.echo_cancellation);
+        self.codec.get_or_insert(cfg.audio_codec);
+        self.asr_mode.get_or_insert(cfg.asr_mode);
+        self.local_model.get_or_insert(cfg.local_model);
+        self.vad_silence_ms.get_or_insert(cfg.vad_silence_ms);
+        let provider = self.cloud_provider.get_or_insert(cfg.cloud_provider);
+        if optional == Some(provider.as_str()) {
+            self.cloud_endpoint = self.cloud_endpoint.or(cfg.iflytek_endpoint);
+            self.cloud_api_key = self.cloud_api_key.or(cfg.iflytek_api_key);
+            self.cloud_api_secret = self.cloud_api_secret.or(cfg.iflytek_api_secret);
+        } else {
+            self.cloud_endpoint.get_or_insert(cfg.cloud_endpoint);
+            self.cloud_api_key.get_or_insert(cfg.cloud_api_key);
+        }
+        self
+    }
+
+    pub(crate) fn provider_name(&self) -> &str {
+        if self.asr_mode.as_deref() == Some("cloud") {
+            self.cloud_provider.as_deref().unwrap_or("FunASR WS")
+        } else if self.local_model.as_deref() == Some("paraformer") {
+            "sherpa-onnx (Paraformer)"
+        } else {
+            "sherpa-onnx (SenseVoice)"
+        }
+    }
 }
 
 /// Envelope delivered to `EchoNative.on(event, listener)`.
@@ -386,14 +373,15 @@ pub enum NativeEventPayload {
 pub struct NativeEvent {
     /// Topic name (`"audio_level"`, `"transcript_interim"`, `"transcript_final"`, `"session_state"`, `"playback_progress"`).
     pub topic: &'static str,
-    /// JSON-serialized payload matching `NativeEventPayload` with camelCase fields.
+    /// JSON-serialized payload with camelCase fields.
     pub json: String,
 }
 
-/// Helper struct for serializing `NativeEventPayload` in camelCase.
+/// Audio levels delivered to the recording meters.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioLevelEvent {
+    pub session_id: String,
     /// Normalized RMS level `[0.0, 1.0]`.
     pub level: f64,
     /// Elapsed recording duration in milliseconds.
@@ -444,6 +432,9 @@ pub struct SessionStateEvent {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackProgressEvent {
+    /// Echoes the caller's request token, including after a stream is reused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<i64>,
     /// Session ID.
     pub session_id: String,
     /// Current playhead position in milliseconds.

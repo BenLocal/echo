@@ -17,90 +17,70 @@ pub enum VadEvent {
 pub struct VoiceActivityDetector {
     sample_rate: u32,
     silence_threshold_ms: i64,
-    energy_threshold: f64,
-    max_segment_ms: i64,
-    min_speech_ms: i64,
-
-    total_samples: u64,
-    in_speech: bool,
-    speech_start_ms: i64,
-    last_voice_ms: i64,
+    total: u64,
+    frame: Vec<f32>,
+    speech: Option<(i64, i64)>, // first and last voiced timestamps
 }
 
 impl VoiceActivityDetector {
-    /// Creates a new VAD instance using `vad_silence_ms` (clamped to 200..5000 ms).
     pub fn new(sample_rate: u32, vad_silence_ms: u32) -> Self {
         Self {
             sample_rate: sample_rate.max(1),
-            silence_threshold_ms: (vad_silence_ms as i64).clamp(200, 5000),
-            energy_threshold: 0.008,
-            max_segment_ms: 25_000,
-            min_speech_ms: 240,
-            total_samples: 0,
-            in_speech: false,
-            speech_start_ms: 0,
-            last_voice_ms: 0,
+            silence_threshold_ms: i64::from(vad_silence_ms.clamp(200, 5000)),
+            total: 0,
+            frame: Vec::new(),
+            speech: None,
         }
     }
 
-    /// Processes a chunk of normalized `f32` PCM and returns zero or more [`VadEvent`]s.
-    pub fn push_pcm(&mut self, samples: &[f32]) -> Vec<VadEvent> {
-        if samples.is_empty() {
-            return Vec::new();
-        }
-        let mut events = Vec::new();
-        // Process in 20ms frames for predictable boundary resolution.
-        let frame_len = ((self.sample_rate as usize) / 50).max(1);
-        for chunk in samples.chunks(frame_len) {
-            let start_sample = self.total_samples;
-            self.total_samples += chunk.len() as u64;
-            let now_ms = ((self.total_samples * 1000) / (self.sample_rate as u64)) as i64;
-            let chunk_start_ms = ((start_sample * 1000) / (self.sample_rate as u64)) as i64;
-            let level = rms_level(chunk);
+    fn now(&self) -> i64 {
+        crate::audio::frames::frames_to_ms(self.total, self.sample_rate)
+    }
 
-            if level >= self.energy_threshold {
-                if !self.in_speech {
-                    self.in_speech = true;
-                    self.speech_start_ms = chunk_start_ms;
-                    self.last_voice_ms = now_ms;
-                    events.push(VadEvent::SpeechStart {
-                        start_ms: self.speech_start_ms,
+    /// Keep incomplete 20 ms frames across callbacks. A packet boundary is
+    /// not a speech boundary, even if the worker coalesces several packets.
+    pub fn push_pcm(&mut self, mut samples: &[f32]) -> Vec<VadEvent> {
+        let mut events = Vec::new();
+        let size = (self.sample_rate as usize / 50).max(1);
+        while !samples.is_empty() {
+            let n = samples.len().min(size - self.frame.len());
+            self.frame.extend_from_slice(&samples[..n]);
+            samples = &samples[n..];
+            if self.frame.len() < size {
+                break;
+            }
+            let voiced = rms_level(&self.frame) >= 0.008;
+            let before = self.now();
+            self.total += size as u64;
+            self.frame.clear();
+            let now = self.now();
+            match self.speech {
+                None if voiced => {
+                    self.speech = Some((before, now));
+                    events.push(VadEvent::SpeechStart { start_ms: before });
+                }
+                None => {}
+                Some((start_ms, _)) if voiced && now - start_ms >= 25_000 => {
+                    events.push(VadEvent::SpeechEnd {
+                        start_ms,
+                        end_ms: now,
                     });
-                } else {
-                    self.last_voice_ms = now_ms;
-                    if now_ms - self.speech_start_ms >= self.max_segment_ms {
+                    self.speech = None;
+                }
+                Some((start_ms, last)) if !voiced && now - last >= self.silence_threshold_ms => {
+                    self.speech = None;
+                    if last - start_ms >= 240 {
                         events.push(VadEvent::SpeechEnd {
-                            start_ms: self.speech_start_ms,
-                            end_ms: now_ms,
-                        });
-                        self.speech_start_ms = now_ms;
-                        events.push(VadEvent::SpeechStart {
-                            start_ms: self.speech_start_ms,
-                        });
-                    } else {
-                        events.push(VadEvent::SpeechContinue {
-                            start_ms: self.speech_start_ms,
-                            current_ms: now_ms,
+                            start_ms,
+                            end_ms: last,
                         });
                     }
                 }
-            } else if self.in_speech {
-                let silence_elapsed = now_ms - self.last_voice_ms;
-                if silence_elapsed >= self.silence_threshold_ms {
-                    self.in_speech = false;
-                    let end_ms = self
-                        .last_voice_ms
-                        .max(self.speech_start_ms + self.min_speech_ms);
-                    if self.last_voice_ms - self.speech_start_ms >= self.min_speech_ms {
-                        events.push(VadEvent::SpeechEnd {
-                            start_ms: self.speech_start_ms,
-                            end_ms,
-                        });
-                    }
-                } else {
+                Some((start_ms, last)) => {
+                    self.speech = Some((start_ms, if voiced { now } else { last }));
                     events.push(VadEvent::SpeechContinue {
-                        start_ms: self.speech_start_ms,
-                        current_ms: now_ms,
+                        start_ms,
+                        current_ms: now,
                     });
                 }
             }
@@ -108,18 +88,17 @@ impl VoiceActivityDetector {
         events
     }
 
-    /// Flushes any active speech segment on recording stop.
     pub fn finish(&mut self) -> Option<VadEvent> {
-        if self.in_speech {
-            self.in_speech = false;
-            let now_ms = ((self.total_samples * 1000) / (self.sample_rate as u64)) as i64;
-            if now_ms > self.speech_start_ms {
-                return Some(VadEvent::SpeechEnd {
-                    start_ms: self.speech_start_ms,
-                    end_ms: now_ms,
-                });
-            }
-        }
-        None
+        let before = self.now();
+        self.total += self.frame.len() as u64;
+        let tail_voice = rms_level(&self.frame) >= 0.008;
+        self.frame.clear();
+        let start_ms = self
+            .speech
+            .take()
+            .map(|s| s.0)
+            .or(tail_voice.then_some(before))?;
+        let end_ms = self.now();
+        (end_ms > start_ms).then_some(VadEvent::SpeechEnd { start_ms, end_ms })
     }
 }

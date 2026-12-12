@@ -8,10 +8,11 @@ pub mod export;
 pub mod player;
 pub mod types;
 
+use anyhow::{Context as _, ensure};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use nsh_core::file_dialog::{FileFilter, SaveDialog};
 use nsh_core::prelude::*;
@@ -27,9 +28,9 @@ use crate::db::{Database, now_unix_ms};
 use crate::export::{format_export, write_export_file};
 use crate::player::PlayerController;
 use crate::types::{
-    AppConfig, AudioDeviceDto, AudioTestStatusDto, CloudTestResultDto, ExportPreviewDto,
-    InitResultDto, LocalModelDto, NativeEvent, SearchHitDto, SegmentDto, SessionSummary,
-    StartSessionRequest, StorageStatsDto,
+    AppConfig, ArchivePage, AudioDeviceDto, AudioTestStatusDto, CloudTestResultDto,
+    ExportPreviewDto, InitResultDto, LocalModelDto, NativeEvent, SearchHitDto, SegmentDto,
+    SessionSummary, StartSessionRequest, StorageStatsDto,
 };
 
 type SubscriberMap = Arc<Mutex<HashMap<u64, (String, async_channel::Sender<String>)>>>;
@@ -41,76 +42,145 @@ struct EchoRuntime {
     recording: Mutex<Option<RecordingController>>,
     audio_test: Mutex<Option<AudioTestController>>,
     player: PlayerController,
+    emitter: EventEmitter,
     subscribers: SubscriberMap,
     next_sub_id: AtomicU64,
     recovered_sessions: Mutex<Vec<String>>,
 }
 
-static RUNTIME: OnceLock<Arc<EchoRuntime>> = OnceLock::new();
-static RUNTIME_INIT: Mutex<()> = Mutex::new(());
-
-fn runtime() -> Result<Arc<EchoRuntime>, String> {
-    if let Some(rt) = RUNTIME.get() {
+fn runtime() -> anyhow::Result<Arc<EchoRuntime>> {
+    static RUNTIME: Mutex<Option<Arc<EchoRuntime>>> = Mutex::new(None);
+    let mut slot = RUNTIME.lock().unwrap();
+    if let Some(rt) = &*slot {
         return Ok(rt.clone());
     }
-    let _init = RUNTIME_INIT.lock().unwrap();
-    if let Some(rt) = RUNTIME.get() {
-        return Ok(rt.clone());
-    }
+    let rt = Arc::new(EchoRuntime::open(resolve_data_dir()?)?);
+    *slot = Some(rt.clone());
+    Ok(rt)
+}
 
-    asr::init_cloud_plugins()?;
-    let data_dir = resolve_data_dir().map_err(|e| e.to_string())?;
-    let db = Arc::new(Database::open(&data_dir).map_err(|e| e.to_string())?);
-    let config = load_config(&data_dir).map_err(|e| e.to_string())?;
-    let recovered = recover_unfinished_sessions(&data_dir, &db).unwrap_or_default();
-
-    let subscribers: SubscriberMap = Arc::new(Mutex::new(HashMap::new()));
-    let subs_clone = subscribers.clone();
-    let emitter: EventEmitter = Arc::new(move |ev: NativeEvent| {
-        let mut stale = Vec::new();
-        let guard = subs_clone.lock().unwrap();
-        for (&id, (topic, tx)) in guard.iter() {
-            if topic == ev.topic && tx.try_send(ev.json.clone()).is_err() {
-                stale.push(id);
-            }
-        }
-        drop(guard);
-        if !stale.is_empty() {
-            let mut guard = subs_clone.lock().unwrap();
-            for id in stale {
-                guard.remove(&id);
-            }
-        }
-    });
-
-    let player = PlayerController::new(emitter);
-    let rt = Arc::new(EchoRuntime {
-        data_dir,
-        db,
-        config: Mutex::new(config),
-        recording: Mutex::new(None),
-        audio_test: Mutex::new(None),
-        player,
-        subscribers,
-        next_sub_id: AtomicU64::new(1),
-        recovered_sessions: Mutex::new(recovered),
-    });
-
-    let _ = RUNTIME.set(rt.clone());
-    Ok(RUNTIME.get().cloned().unwrap_or(rt))
+// All blocking work and error conversion for the NSH boundary lives here.
+async fn with_runtime<T: Send + 'static>(
+    run: impl FnOnce(&EchoRuntime) -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    blocking(move || run(runtime()?.as_ref()))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 impl EchoRuntime {
-    fn emitter(&self) -> EventEmitter {
-        let subs = self.subscribers.clone();
-        Arc::new(move |ev: NativeEvent| {
-            let guard = subs.lock().unwrap();
-            for (topic, tx) in guard.values() {
-                if topic == ev.topic {
-                    let _ = tx.try_send(ev.json.clone());
-                }
-            }
+    fn open(data_dir: PathBuf) -> anyhow::Result<Self> {
+        asr::init_cloud_plugins().map_err(anyhow::Error::msg)?;
+        let db = Arc::new(Database::open(&data_dir)?);
+        let config = Mutex::new(load_config(&data_dir)?);
+        let recovered = recover_unfinished_sessions(&data_dir, &db).unwrap_or_default();
+        let subscribers: SubscriberMap = Arc::default();
+        let listeners = subscribers.clone();
+        let emitter: EventEmitter = Arc::new(move |ev: NativeEvent| {
+            listeners
+                .lock()
+                .unwrap()
+                .retain(|_, (topic, tx)| topic != ev.topic || tx.try_send(ev.json.clone()).is_ok());
+        });
+        Ok(Self {
+            data_dir,
+            db,
+            config,
+            recording: Mutex::new(None),
+            audio_test: Mutex::new(None),
+            player: PlayerController::new(emitter.clone()),
+            emitter,
+            subscribers,
+            next_sub_id: AtomicU64::new(1),
+            recovered_sessions: Mutex::new(recovered),
         })
+    }
+
+    fn session(&self, id: &str) -> anyhow::Result<SessionSummary> {
+        self.db.get_session(id)?.context("session not found")
+    }
+
+    fn start(&self, request: StartSessionRequest) -> anyhow::Result<SessionSummary> {
+        let mut current = self.recording.lock().unwrap();
+        self.audio_test.lock().unwrap().take();
+        if let Some(prev) = current.take() {
+            prev.stop(&self.db, &self.emitter)?;
+        }
+        self.player.stop();
+        let req = request.with_defaults(
+            self.config.lock().unwrap().clone(),
+            optional_cloud_provider(),
+        );
+        let id = format!("sess_{}", Uuid::new_v4().simple());
+        let title = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("实时录音");
+        let codec = audio::writer::recording_codec(req.codec.as_deref());
+        self.db.create_session(
+            &id,
+            title,
+            req.source_type.as_deref().unwrap_or("mic"),
+            "recording",
+            codec,
+            req.provider_name(),
+            &audio::writer::audio_path(&id, codec),
+            now_unix_ms(),
+        )?;
+        match RecordingController::start(
+            &self.data_dir,
+            self.db.clone(),
+            self.emitter.clone(),
+            &req,
+            id.clone(),
+        ) {
+            Ok(ctrl) => {
+                *current = Some(ctrl);
+                self.session(&id)
+            }
+            Err(err) => {
+                self.db.delete_session(&id)?;
+                audio::writer::discard_parts(&self.data_dir, id.as_str());
+                Err(err)
+            }
+        }
+    }
+
+    fn pause_recording(&self, id: &str, paused: bool) -> anyhow::Result<()> {
+        let recording = self.recording.lock().unwrap();
+        let ctrl = recording
+            .as_ref()
+            .filter(|r| r.session_id == id)
+            .context("recording session not active")?;
+        ctrl.set_paused(paused, &self.db, &self.emitter)
+    }
+
+    fn stop(&self, id: &str) -> anyhow::Result<SessionSummary> {
+        // Hold this guard through the final ASR flush, encode and database write.
+        let mut recording = self.recording.lock().unwrap();
+        if let Some(ctrl) = recording.take_if(|r| r.session_id == id) {
+            ctrl.stop(&self.db, &self.emitter)
+        } else {
+            self.session(id)
+        }
+    }
+
+    fn delete(&self, id: &str) -> anyhow::Result<bool> {
+        let recording = self.recording.lock().unwrap();
+        ensure!(
+            !recording.as_ref().is_some_and(|r| r.session_id == id),
+            "请先停止当前录音后再删除会话"
+        );
+        self.player.stop();
+        let Some(rel) = self.db.delete_session(id)? else {
+            return Ok(false);
+        };
+        let _ = std::fs::remove_file(self.data_dir.join(rel));
+        audio::writer::discard_parts(&self.data_dir, id);
+        Ok(true)
     }
 
     fn subscribe(&self, topic: String, tx: async_channel::Sender<String>) -> u64 {
@@ -132,67 +202,47 @@ pub struct EchoNative;
 impl EchoNative {
     /// Initializes the native runtime, recovers any interrupted recordings, and returns config & device state.
     pub async fn init() -> Result<InitResultDto, String> {
-        blocking(|| {
-            let rt = runtime()?;
+        with_runtime(move |rt| {
             let config = rt.config.lock().unwrap().clone();
-            let recovered_sessions = std::mem::take(&mut *rt.recovered_sessions.lock().unwrap());
-            let storage = rt
-                .db
-                .storage_stats(&rt.data_dir)
-                .map_err(|e| e.to_string())?;
+            let storage = rt.db.storage_stats(&rt.data_dir)?;
             let devices = list_input_devices();
-            let system_audio_status = system_audio_status(&devices);
             Ok(InitResultDto {
                 config,
-                recovered_sessions,
                 storage,
+                system_audio_status: system_audio_status(&devices),
                 devices,
-                system_audio_status,
+                recovered_sessions: std::mem::take(&mut *rt.recovered_sessions.lock().unwrap()),
                 optional_cloud_provider: optional_cloud_provider().map(str::to_owned),
             })
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     /// Reads the current persisted user configuration.
     pub async fn get_config() -> Result<AppConfig, String> {
-        blocking(|| {
-            let rt = runtime()?;
-            Ok(rt.config.lock().unwrap().clone())
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        with_runtime(move |rt| Ok(rt.config.lock().unwrap().clone())).await
     }
 
     /// Persists updated user configuration atomically to `config.json`.
     pub async fn save_config(config: AppConfig) -> Result<(), String> {
-        blocking(move || {
-            let rt = runtime()?;
-            let recording = rt.recording.lock().unwrap();
+        with_runtime(move |rt| {
+            let mut recording = rt.recording.lock().unwrap();
             let mut current = rt.config.lock().unwrap();
-            let active_change = recording
-                .as_ref()
+            let mut change = recording
+                .as_mut()
                 .filter(|_| current.mic_noise_suppression != config.mic_noise_suppression);
-            let denoiser = if active_change.is_some() && config.mic_noise_suppression {
-                Some(
-                    audio::denoise::MicDenoiser::new()
-                        .map_err(|err| format!("无法启动麦克风降噪: {err}"))?,
-                )
-            } else {
-                None
+            let next = match change {
+                Some(ref mut active) => active.denoising.prepare(config.mic_noise_suppression)?,
+                None => None,
             };
-            save_config(&rt.data_dir, &config).map_err(|e| e.to_string())?;
+            save_config(&rt.data_dir, &config)?;
             *current = config;
-            if let Some(recording) = active_change {
-                recording
-                    .set_mic_denoiser(denoiser)
-                    .map_err(|e| e.to_string())?;
+            if let Some(active) = change {
+                active.set_mic_denoiser(next)?;
             }
             Ok(())
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     /// Lists available audio input devices reported by `cpal`.
@@ -206,251 +256,68 @@ impl EchoNative {
     pub async fn start_audio_test(
         mic_device: Option<String>,
     ) -> Result<AudioTestStatusDto, String> {
-        blocking(move || {
-            let rt = runtime()?;
-            if let Some(prev) = rt.audio_test.lock().unwrap().take() {
-                prev.stop();
-            }
+        with_runtime(move |rt| {
+            let mut audio_test = rt.audio_test.lock().unwrap();
+            audio_test.take();
             let dev = mic_device
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| rt.config.lock().unwrap().mic_device.clone());
-            let (ctrl, status) =
-                AudioTestController::start(&dev, rt.emitter()).map_err(|e| e.to_string())?;
-            *rt.audio_test.lock().unwrap() = Some(ctrl);
+            let (ctrl, status) = AudioTestController::start(&dev, rt.emitter.clone())?;
+            *audio_test = Some(ctrl);
             Ok(status)
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     /// Stops any running audio input meter test.
     pub async fn stop_audio_test() -> Result<(), String> {
-        blocking(|| {
-            let rt = runtime()?;
-            if let Some(ctrl) = rt.audio_test.lock().unwrap().take() {
-                ctrl.stop();
-            }
+        with_runtime(move |rt| {
+            rt.audio_test.lock().unwrap().take();
             Ok(())
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     /// Starts a new audio recording and live ASR session.
     pub async fn start_session(request: StartSessionRequest) -> Result<SessionSummary, String> {
-        blocking(move || {
-            let rt = runtime()?;
-            if let Some(test_ctrl) = rt.audio_test.lock().unwrap().take() {
-                test_ctrl.stop();
-            }
-            let mut recording = rt.recording.lock().unwrap();
-            if let Some(prev) = recording.take() {
-                let _ = prev.stop(&rt.db, &rt.emitter());
-            }
-            rt.player.stop();
-
-            let cfg = rt.config.lock().unwrap().clone();
-            let mut merged = request;
-            if merged.source_type.is_none() {
-                merged.source_type = Some(cfg.input_source.clone());
-            }
-            if merged.mic_device.is_none() {
-                merged.mic_device = Some(cfg.mic_device.clone());
-            }
-            merged
-                .mic_noise_suppression
-                .get_or_insert(cfg.mic_noise_suppression);
-            merged.echo_cancellation = merged.echo_cancellation.or(cfg.echo_cancellation);
-            if merged.codec.is_none() {
-                merged.codec = Some(cfg.audio_codec.clone());
-            }
-            if merged.asr_mode.is_none() {
-                merged.asr_mode = Some(cfg.asr_mode.clone());
-            }
-            if merged.local_model.is_none() {
-                merged.local_model = Some(cfg.local_model.clone());
-            }
-            if merged.vad_silence_ms.is_none() {
-                merged.vad_silence_ms = Some(cfg.vad_silence_ms);
-            }
-            if merged.cloud_provider.is_none() {
-                merged.cloud_provider = Some(cfg.cloud_provider.clone());
-            }
-            if optional_cloud_provider()
-                .is_some_and(|name| merged.cloud_provider.as_deref() == Some(name))
-            {
-                merged.cloud_endpoint = merged.cloud_endpoint.or(cfg.iflytek_endpoint);
-                merged.cloud_api_key = merged.cloud_api_key.or(cfg.iflytek_api_key);
-                merged.cloud_api_secret = merged.cloud_api_secret.or(cfg.iflytek_api_secret);
-            } else {
-                merged.cloud_endpoint.get_or_insert(cfg.cloud_endpoint);
-                merged.cloud_api_key.get_or_insert(cfg.cloud_api_key);
-            }
-
-            let session_id = format!("sess_{}", Uuid::new_v4().simple());
-            let started_at = now_unix_ms();
-            let title = merged
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| "实时录音".to_owned());
-            let source_type = merged
-                .source_type
-                .clone()
-                .unwrap_or_else(|| "mic".to_owned());
-            let codec = merged
-                .codec
-                .clone()
-                .unwrap_or_else(|| "FLAC 16kHz".to_owned());
-            let asr_mode = merged
-                .asr_mode
-                .clone()
-                .unwrap_or_else(|| "local".to_owned());
-            let asr_provider = if asr_mode == "cloud" {
-                merged
-                    .cloud_provider
-                    .clone()
-                    .unwrap_or_else(|| "FunASR WS".to_owned())
-            } else if merged.local_model.as_deref() == Some("paraformer") {
-                "sherpa-onnx (Paraformer)".to_owned()
-            } else {
-                "sherpa-onnx (SenseVoice)".to_owned()
-            };
-            let rel_audio_path = if codec.to_ascii_lowercase().contains("wav") {
-                format!("audio/{session_id}.wav")
-            } else {
-                format!("audio/{session_id}.flac")
-            };
-
-            rt.db
-                .create_session(
-                    &session_id,
-                    &title,
-                    &source_type,
-                    "recording",
-                    &codec,
-                    &asr_provider,
-                    &rel_audio_path,
-                    started_at,
-                )
-                .map_err(|e| e.to_string())?;
-
-            let emitter = rt.emitter();
-            match RecordingController::start(
-                &rt.data_dir,
-                rt.db.clone(),
-                emitter,
-                &merged,
-                session_id.clone(),
-            ) {
-                Ok(ctrl) => {
-                    *recording = Some(ctrl);
-                    rt.db
-                        .get_session(&session_id)
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| "session disappeared after creation".to_owned())
-                }
-                Err(err) => {
-                    let _ = rt.db.delete_session(&session_id);
-                    Err(err.to_string())
-                }
-            }
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        with_runtime(move |rt| rt.start(request)).await
     }
 
     /// Returns the engine selected by the active recording, including any local fallback.
     pub async fn get_recording_asr_engine(session_id: String) -> Result<Option<String>, String> {
-        blocking(move || {
-            let rt = runtime()?;
-            let recording = rt.recording.lock().unwrap();
-            Ok(recording
+        with_runtime(move |rt| {
+            let guard = rt.recording.lock().unwrap();
+            Ok(guard
                 .as_ref()
-                .filter(|recording| recording.session_id == session_id)
-                .map(|recording| recording.asr_engine.clone()))
+                .filter(|r| r.session_id == session_id)
+                .map(|r| r.asr_engine.clone()))
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     /// Pauses the active recording session.
     pub async fn pause_session(session_id: String) -> Result<(), String> {
-        blocking(move || {
-            let rt = runtime()?;
-            let guard = rt.recording.lock().unwrap();
-            let rec = guard
-                .as_ref()
-                .filter(|r| r.session_id == session_id)
-                .ok_or_else(|| "recording session not active".to_owned())?;
-            rec.pause(&rt.db, &rt.emitter()).map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        with_runtime(move |rt| rt.pause_recording(&session_id, true)).await
     }
 
     /// Resumes a paused recording session.
     pub async fn resume_session(session_id: String) -> Result<(), String> {
-        blocking(move || {
-            let rt = runtime()?;
-            let guard = rt.recording.lock().unwrap();
-            let rec = guard
-                .as_ref()
-                .filter(|r| r.session_id == session_id)
-                .ok_or_else(|| "recording session not active".to_owned())?;
-            rec.resume(&rt.db, &rt.emitter()).map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        with_runtime(move |rt| rt.pause_recording(&session_id, false)).await
     }
 
     /// Stops recording, seals the session audio file, and returns the completed summary.
     pub async fn stop_session(session_id: String) -> Result<SessionSummary, String> {
-        blocking(move || {
-            let rt = runtime()?;
-            let rec = {
-                let mut guard = rt.recording.lock().unwrap();
-                if guard.as_ref().is_some_and(|r| r.session_id == session_id) {
-                    guard.take()
-                } else {
-                    None
-                }
-            };
-            if let Some(ctrl) = rec {
-                ctrl.stop(&rt.db, &rt.emitter()).map_err(|e| e.to_string())
-            } else {
-                rt.db
-                    .get_session(&session_id)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| "session not found".to_owned())
-            }
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        with_runtime(move |rt| rt.stop(&session_id)).await
     }
 
     /// Toggles the bookmark status of `segment_id` and returns the new bookmark boolean.
     pub async fn toggle_bookmark(segment_id: i64) -> Result<bool, String> {
-        blocking(move || {
-            let rt = runtime()?;
-            rt.db.toggle_bookmark(segment_id).map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        with_runtime(move |rt| rt.db.toggle_bookmark(segment_id)).await
     }
 
     /// Marks the most recent finalized segment in `session_id` as bookmarked.
     pub async fn bookmark_latest(session_id: String) -> Result<Option<i64>, String> {
-        blocking(move || {
-            let rt = runtime()?;
-            rt.db
-                .bookmark_latest(&session_id)
-                .map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        with_runtime(move |rt| rt.db.bookmark_latest(&session_id)).await
     }
 
     /// Lists recorded sessions ordered newest-first, optionally filtered by `query`.
@@ -459,83 +326,36 @@ impl EchoNative {
         limit: Option<u32>,
         offset: Option<u32>,
     ) -> Result<Vec<SessionSummary>, String> {
-        blocking(move || {
-            let rt = runtime()?;
+        with_runtime(move |rt| {
             rt.db
                 .list_sessions(query.as_deref(), limit.unwrap_or(200), offset.unwrap_or(0))
-                .map_err(|e| e.to_string())
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     /// Renames a session title in SQLite.
     pub async fn rename_session(session_id: String, title: String) -> Result<bool, String> {
-        blocking(move || {
-            let rt = runtime()?;
-            rt.db
-                .rename_session(&session_id, &title)
-                .map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        with_runtime(move |rt| rt.db.rename_session(&session_id, &title)).await
     }
 
     /// Deletes a single transcript segment and its FTS5 index row.
     pub async fn delete_segment(segment_id: i64) -> Result<bool, String> {
-        blocking(move || {
-            let rt = runtime()?;
-            let deleted = rt
-                .db
-                .delete_segment(segment_id)
-                .map_err(|e| e.to_string())?;
-            Ok(deleted.is_some())
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        with_runtime(move |rt| Ok(rt.db.delete_segment(segment_id)?.is_some())).await
     }
 
     /// Deletes a session, its transcript segments, and its local audio file.
     pub async fn delete_session(session_id: String) -> Result<bool, String> {
-        blocking(move || {
-            let rt = runtime()?;
-            if rt
-                .recording
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|r| r.session_id == session_id)
-            {
-                return Err("请先停止当前录音后再删除会话".to_owned());
-            }
-            rt.player.stop();
-            let audio_rel = rt
-                .db
-                .delete_session(&session_id)
-                .map_err(|e| e.to_string())?;
-            if let Some(rel) = audio_rel {
-                let _ = std::fs::remove_file(rt.data_dir.join(&rel));
-                let _ =
-                    std::fs::remove_file(rt.data_dir.join(format!("audio/{session_id}.pcm.part")));
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        with_runtime(move |rt| rt.delete(&session_id)).await
     }
 
     /// Loads all persisted transcript segments for `session_id`.
     pub async fn get_session_segments(session_id: String) -> Result<Vec<SegmentDto>, String> {
-        blocking(move || {
-            let rt = runtime()?;
-            rt.db
-                .get_session_segments(&session_id)
-                .map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        with_runtime(move |rt| rt.db.get_session_segments(&session_id)).await
+    }
+
+    /// Reads the first search page and its transcript hits together.
+    pub async fn search_archive(query: String) -> Result<ArchivePage, String> {
+        with_runtime(move |rt| rt.db.search_archive(&query)).await
     }
 
     /// Executes full-text FTS5 trigram search across transcript segments.
@@ -543,34 +363,24 @@ impl EchoNative {
         query: String,
         session_id: Option<String>,
     ) -> Result<Vec<SearchHitDto>, String> {
-        blocking(move || {
-            let rt = runtime()?;
-            rt.db
-                .search_segments(&query, session_id.as_deref())
-                .map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        with_runtime(move |rt| rt.db.search_segments(&query, session_id.as_deref())).await
     }
 
     /// Decodes normalized waveform bars `[0.08..0.96]` from the session's audio file via `symphonia`.
     pub async fn get_waveform(session_id: String, bins: Option<u32>) -> Result<Vec<f64>, String> {
-        blocking(move || {
-            let rt = runtime()?;
-            let count = bins.unwrap_or(136).clamp(16, 512) as usize;
-            let Some(sess) = rt.db.get_session(&session_id).map_err(|e| e.to_string())? else {
-                return Ok(vec![0.12; count]);
-            };
-            let audio_path = rt.data_dir.join(&sess.audio_path);
-            if !audio_path.exists() {
-                return Ok(vec![0.12; count]);
+        with_runtime(move |rt| {
+            let count = (bins.unwrap_or(audio::preview::BINS as u32).clamp(16, 512)) as usize;
+            if let Some(sess) = rt.db.get_session(&session_id)? {
+                let path = rt.data_dir.join(sess.audio_path);
+                if path.is_file() {
+                    return rt
+                        .player
+                        .archive_waveform(&path, count, Some((&rt.db, &session_id)));
+                }
             }
-            rt.player
-                .waveform(&audio_path, count)
-                .map_err(|e| e.to_string())
+            Ok(vec![0.12; count])
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     /// Seeks to `start_ms` in `session_id`'s audio file via `symphonia` and begins playback via `cpal`.
@@ -578,84 +388,67 @@ impl EchoNative {
         session_id: String,
         start_ms: i64,
         rate: Option<f64>,
+        request_id: Option<i64>,
     ) -> Result<(), String> {
-        blocking(move || {
-            let rt = runtime()?;
-            let sess = rt
-                .db
-                .get_session(&session_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "session not found".to_owned())?;
-            let audio_path = rt.data_dir.join(&sess.audio_path);
-            if !audio_path.exists() {
-                return Err(format!("音频文件不存在: {}", audio_path.display()));
-            }
-            rt.player
-                .play(
-                    session_id,
-                    audio_path,
-                    start_ms,
-                    sess.duration_ms,
-                    rate.unwrap_or(1.0),
-                )
-                .map_err(|e| e.to_string())
+        with_runtime(move |rt| {
+            let sess = rt.session(&session_id)?;
+            let audio_path = rt.data_dir.join(sess.audio_path);
+            ensure!(
+                audio_path.is_file(),
+                "音频文件不存在: {}",
+                audio_path.display()
+            );
+            rt.player.play_with_request(
+                session_id,
+                audio_path,
+                start_ms,
+                sess.duration_ms,
+                rate.unwrap_or(1.0),
+                request_id,
+            )
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     /// Pauses current audio playback.
     pub async fn pause_playback() -> Result<(), String> {
-        blocking(|| {
-            let rt = runtime()?;
+        with_runtime(move |rt| {
             rt.player.pause();
             Ok(())
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     /// Resumes paused audio playback.
     pub async fn resume_playback() -> Result<(), String> {
-        blocking(|| {
-            let rt = runtime()?;
+        with_runtime(move |rt| {
             rt.player.resume();
             Ok(())
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     /// Seeks active playback to `position_ms`.
     pub async fn seek_playback(position_ms: i64) -> Result<(), String> {
-        blocking(move || {
-            let rt = runtime()?;
-            rt.player.seek(position_ms).map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        with_runtime(move |rt| rt.player.seek(position_ms)).await
     }
 
     /// Sets playback speed multiplier (`0.75..2.0`).
     pub async fn set_playback_rate(rate: f64) -> Result<(), String> {
-        blocking(move || {
-            let rt = runtime()?;
+        with_runtime(move |rt| {
             rt.player.set_rate(rate);
             Ok(())
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     /// Sets playback output volume (`0.0..=1.5`).
     pub async fn set_playback_volume(volume: f64) -> Result<(), String> {
-        blocking(move || {
-            let rt = runtime()?;
+        with_runtime(move |rt| {
             rt.player.set_volume(volume);
             Ok(())
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     /// Renders export preview text and stats for `format` (`"md"`, `"srt"`, or `"txt"`).
@@ -663,21 +456,14 @@ impl EchoNative {
         session_id: String,
         format: String,
     ) -> Result<ExportPreviewDto, String> {
-        blocking(move || {
-            let rt = runtime()?;
-            let sess = rt
-                .db
-                .get_session(&session_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "session not found".to_owned())?;
-            let segs = rt
-                .db
-                .get_session_segments(&session_id)
-                .map_err(|e| e.to_string())?;
-            format_export(&sess, &segs, &format).map_err(|e| e.to_string())
+        with_runtime(move |rt| {
+            format_export(
+                &rt.session(&session_id)?,
+                &rt.db.get_session_segments(&session_id)?,
+                &format,
+            )
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     /// Exports `session_id` in `format` (`"md"`, `"srt"`, or `"txt"`) to `target_path`.
@@ -686,22 +472,15 @@ impl EchoNative {
         format: String,
         target_path: String,
     ) -> Result<ExportPreviewDto, String> {
-        blocking(move || {
-            let rt = runtime()?;
-            let sess = rt
-                .db
-                .get_session(&session_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "session not found".to_owned())?;
-            let segs = rt
-                .db
-                .get_session_segments(&session_id)
-                .map_err(|e| e.to_string())?;
-            write_export_file(&sess, &segs, &format, PathBuf::from(&target_path).as_path())
-                .map_err(|e| e.to_string())
+        with_runtime(move |rt| {
+            write_export_file(
+                &rt.session(&session_id)?,
+                &rt.db.get_session_segments(&session_id)?,
+                &format,
+                std::path::Path::new(&target_path),
+            )
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     /// Opens the system Save dialog and exports `session_id` in `format`, returning the chosen path or `null` if cancelled.
@@ -709,117 +488,43 @@ impl EchoNative {
         session_id: String,
         format: String,
     ) -> Result<Option<String>, String> {
-        let ext = match format.trim().to_ascii_lowercase().as_str() {
-            "srt" => "srt",
-            "txt" => "txt",
-            _ => "md",
-        }
-        .to_owned();
-
-        let sid_for_meta = session_id.clone();
-        let suggested_name = blocking(move || {
-            let rt = runtime()?;
-            let sess = rt
-                .db
-                .get_session(&sid_for_meta)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "session not found".to_owned())?;
-            let safe_title: String = sess
-                .title
-                .chars()
-                .map(|c| {
-                    if c == '/' || c == '\\' || c == ':' {
-                        '_'
-                    } else {
-                        c
-                    }
-                })
-                .collect();
-            Ok::<String, String>(format!("{safe_title}.{ext}"))
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-
-        let filter_name = match format.trim().to_ascii_lowercase().as_str() {
-            "srt" => "SRT 字幕",
-            "txt" => "纯文本",
-            _ => "Markdown",
+        let (ext, label) = match format.trim().to_ascii_lowercase().as_str() {
+            "srt" => ("srt", "SRT 字幕"),
+            "txt" => ("txt", "纯文本"),
+            _ => ("md", "Markdown"),
         };
-        let ext_slice = match format.trim().to_ascii_lowercase().as_str() {
-            "srt" => ["srt"],
-            "txt" => ["txt"],
-            _ => ["md"],
-        };
-
+        let id = session_id.clone();
+        let title =
+            with_runtime(move |rt| Ok(rt.session(&id)?.title.replace(['/', '\\', ':'], "_")))
+                .await?;
         let chosen = pick_save_path(
             SaveDialog::new()
-                .file_name(suggested_name)
-                .filter(FileFilter::new(filter_name, ext_slice))
+                .file_name(format!("{title}.{ext}"))
+                .filter(FileFilter::new(label, [ext]))
                 .button_label("导出"),
         )
         .await?;
-
         let Some(target) = chosen else {
             return Ok(None);
         };
-
-        let target_str = target.to_string_lossy().into_owned();
-        let target_clone = target_str.clone();
-        blocking(move || {
-            let rt = runtime()?;
-            let sess = rt
-                .db
-                .get_session(&session_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "session not found".to_owned())?;
-            let segs = rt
-                .db
-                .get_session_segments(&session_id)
-                .map_err(|e| e.to_string())?;
-            write_export_file(
-                &sess,
-                &segs,
-                &format,
-                PathBuf::from(&target_clone).as_path(),
-            )
-            .map_err(|e| e.to_string())?;
-            Ok::<(), String>(())
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-
-        Ok(Some(target_str))
+        let path = target.to_string_lossy().into_owned();
+        Self::export_session(session_id, format, path.clone()).await?;
+        Ok(Some(path))
     }
 
     /// Computes disk usage across audio recordings, SQLite WAL database, and local models.
     pub async fn get_storage_stats() -> Result<StorageStatsDto, String> {
-        blocking(|| {
-            let rt = runtime()?;
-            rt.db.storage_stats(&rt.data_dir).map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        with_runtime(move |rt| rt.db.storage_stats(&rt.data_dir)).await
     }
 
     /// Rebuilds the SQLite FTS5 trigram full-text index.
     pub async fn rebuild_fts_index() -> Result<(), String> {
-        blocking(|| {
-            let rt = runtime()?;
-            rt.db.rebuild_fts_index().map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        with_runtime(move |rt| rt.db.rebuild_fts_index()).await
     }
 
     /// Opens the Echo local data directory in the system file manager (Finder / Files).
     pub async fn open_data_dir() -> Result<(), String> {
-        let dir = blocking(|| {
-            let rt = runtime()?;
-            Ok::<PathBuf, String>(rt.data_dir.clone())
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        reveal_path(dir).await
+        reveal_path(with_runtime(|rt| Ok(rt.data_dir.clone())).await?).await
     }
 
     /// Tests WebSocket TLS/handshake connectivity for the given cloud ASR provider and endpoint.
@@ -844,13 +549,11 @@ impl EchoNative {
 
     /// Returns local offline ASR model statuses under `<app_data_dir>/models/`.
     pub async fn list_local_models() -> Result<Vec<LocalModelDto>, String> {
-        blocking(|| {
-            let rt = runtime()?;
+        with_runtime(move |rt| {
             let active = rt.config.lock().unwrap().local_model.clone();
             Ok(list_local_models(&rt.data_dir, &active))
         })
         .await
-        .map_err(|e| e.to_string())?
     }
 
     /// Subscribes to native background events (`"audio_level"`, `"transcript_interim"`, `"transcript_final"`, `"session_state"`, `"playback_progress"`).
@@ -882,6 +585,9 @@ impl EchoNative {
 fn native(registry: &mut Registry) {
     registry.module::<EchoNative>();
 }
+
+#[cfg(test)]
+mod properties;
 
 #[cfg(test)]
 mod tests {
@@ -1333,42 +1039,14 @@ mod tests {
     #[test]
     fn async_asr_worker_coalesces_and_flushes_on_finish() {
         use crate::asr::AsrEngine;
-        use crate::asr::worker::AsyncAsrWorker;
-        use std::sync::{Arc, Mutex};
-
-        struct MockEngine {
-            seen_samples: Arc<Mutex<usize>>,
-            finished: Arc<Mutex<bool>>,
-        }
-
-        impl AsrEngine for MockEngine {
-            fn start(&mut self, _sample_rate: u32) -> anyhow::Result<()> {
-                Ok(())
-            }
-            fn push_pcm(&mut self, pcm_16k_mono: &[f32]) -> anyhow::Result<()> {
-                *self.seen_samples.lock().unwrap() += pcm_16k_mono.len();
-                Ok(())
-            }
-            fn finish(&mut self) -> anyhow::Result<()> {
-                *self.finished.lock().unwrap() = true;
-                Ok(())
-            }
-        }
-
-        let seen = Arc::new(Mutex::new(0usize));
-        let finished = Arc::new(Mutex::new(false));
-        let mut worker = AsyncAsrWorker::spawn(Box::new(MockEngine {
-            seen_samples: seen.clone(),
-            finished: finished.clone(),
-        }))
-        .unwrap();
-
+        let (mut worker, seen) = crate::asr::worker::tests::tracked_worker();
         worker.push_pcm(&[0.1; 1600]).unwrap();
         worker.push_pcm(&[0.2; 3200]).unwrap();
         worker.finish().unwrap();
 
-        assert_eq!(*seen.lock().unwrap(), 4800);
-        assert!(*finished.lock().unwrap());
+        let state = seen.lock().unwrap();
+        assert_eq!(state.samples.len(), 4800);
+        assert_eq!(state.finishes, 1);
     }
 
     #[test]

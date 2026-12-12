@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d15e033ba12740f5593c175b779e9c055ba4f2a65c08096e813fe9b7152fa027 # shrinks to actions = [0], stop_and_delete_together = false, codec = "OGG Vorbis"

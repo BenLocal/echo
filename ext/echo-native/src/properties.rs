@@ -1,0 +1,232 @@
+//! Native API state transitions on isolated, simulated sessions.
+use super::*;
+use proptest::prelude::*;
+use tempfile::TempDir;
+
+proptest! {
+    #[test]
+    fn audio_units_round_down_without_wrapping(count in any::<u64>(), ms in any::<i64>(), rate in any::<u32>()) {
+        use audio::frames::*;
+        prop_assert_eq!(samples_to_ms(count), (count / 16) as i64);
+        // Decompose before multiplying, independently of the production code.
+        let hz = u64::from(rate.max(1));
+        let duration = (count / hz).saturating_mul(1000).saturating_add(count % hz * 1000 / hz);
+        prop_assert_eq!(frames_to_ms(count, rate), i64::try_from(duration).unwrap_or(i64::MAX));
+        let t = ms.max(0) as u64;
+        let r = u64::from(rate);
+        let target = (t / 1000).saturating_mul(r).saturating_add((t % 1000) * r / 1000);
+        prop_assert_eq!(seek_frame(ms, rate), target);
+    }
+}
+
+#[test]
+fn scaling_past_the_old_multiply_limit_does_not_reset_the_clock() {
+    use audio::frames::*;
+    let frames = u64::MAX / 1000 + 1;
+    assert_eq!(samples_to_ms(frames), 1_152_921_504_606_847);
+    let time = (u64::MAX / 16_000 + 1) as i64;
+    assert_eq!(seek_frame(time, TARGET_SAMPLE_RATE), 18_446_744_073_709_552);
+    assert_eq!(seek_frame(i64::MAX, TARGET_SAMPLE_RATE), u64::MAX);
+    assert_eq!(frames_to_ms(u64::MAX, 1), i64::MAX);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    #[test]
+    fn active_or_paused_sessions_are_never_deleted(
+        actions in prop::collection::vec(0..4u8, 1..12), stop_and_delete_together in any::<bool>(),
+        codec in prop::sample::select(vec!["WAV 16kHz","FLAC 16kHz","OGG Vorbis"])
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let rt = EchoRuntime::open(tmp.path().to_owned()).unwrap();
+        let session = rt
+            .start(StartSessionRequest {
+                simulate_input: Some(true),
+                codec: Some(codec.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let wav = codec == "WAV 16kHz";
+        prop_assert_eq!(&session.codec, if wav {"WAV 16kHz"} else {"FLAC 16kHz"});
+        let id = &session.id;
+        let mut paused = false;
+        for op in actions {
+            match op {
+                0 | 1 => {
+                    paused = op == 0;
+                    rt.pause_recording(id, paused).unwrap();
+                }
+                2 => prop_assert!(rt.delete(id).is_err()),
+                _ => prop_assert!(rt.stop("nonexistent").is_err()),
+            }
+            let row = rt.session(id).unwrap();
+            prop_assert_eq!(row.status, if paused { "paused" } else { "recording" });
+            prop_assert!(rt.delete(id).is_err());
+        }
+        let removed = if stop_and_delete_together {
+            std::thread::scope(|scope| {
+                let stop = scope.spawn(|| rt.stop(id));
+                let removed = rt.delete(id).unwrap_or(false);
+                assert_eq!(stop.join().unwrap().unwrap().status, "completed");
+                removed
+            })
+        } else {
+            prop_assert_eq!(rt.stop(id).unwrap().status, "completed");
+            false
+        };
+        let audio = tmp.path().join(&session.audio_path);
+        if !removed {
+            prop_assert!(audio.is_file());
+            let encoded=std::fs::read(&audio).unwrap();
+            prop_assert_eq!(&encoded[..4], if wav { b"RIFF" } else { b"fLaC" });
+            prop_assert_eq!(rt.stop(id).unwrap().status, "completed");
+            prop_assert!(rt.delete(id).unwrap());
+        }
+        prop_assert!(!audio.exists());
+        prop_assert!(!rt.delete(id).unwrap());
+        prop_assert!(rt.db.get_session(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn one_event_per_matching_subscription(actions in prop::collection::vec(0..4u8, 1..50)) {
+        let tmp = TempDir::new().unwrap();
+        let rt = EchoRuntime::open(tmp.path().to_owned()).unwrap();
+        let mut listeners = Vec::new();
+        for op in actions {
+            if op <= 1 {
+                let (tx, rx) = async_channel::unbounded();
+                let topic = if op == 0 { "foo" } else { "bar" };
+                let id = rt.subscribe(topic.to_owned(), tx);
+                listeners.push((id, topic, rx));
+            } else if let Some((id, _, rx)) = listeners.pop() {
+                if op == 2 {
+                    rt.unsubscribe(id);
+                }
+                drop(rx);
+            }
+            for topic in ["foo", "bar"] {
+                (rt.emitter)(NativeEvent {
+                    topic,
+                    json: "{}".to_owned(),
+                });
+                for (_, expected, rx) in &listeners {
+                    prop_assert_eq!(rx.try_recv().is_ok(), *expected == topic);
+                    prop_assert!(rx.is_empty());
+                }
+            }
+            prop_assert_eq!(rt.subscribers.lock().unwrap().len(), listeners.len());
+        }
+    }
+}
+
+proptest! {
+    #[test]
+    fn request_overrides_win_and_provider_credentials_never_cross(
+        plugin in any::<bool>(), override_key in proptest::option::of(".{0,20}"),
+        override_endpoint in proptest::option::of(".{0,30}"),
+        override_aec in proptest::option::of(any::<bool>()), default_aec in proptest::option::of(any::<bool>()),
+        override_nr in proptest::option::of(any::<bool>()), default_nr in any::<bool>(),
+        saved_plugin in any::<bool>()
+    ) {
+        let cfg = AppConfig {
+            cloud_provider: if saved_plugin { "plugin" } else { "FunASR WS" }.into(),
+            cloud_endpoint: "default.url".into(),
+            cloud_api_key: "default.key".into(),
+            iflytek_endpoint: Some("separate.url".into()),
+            iflytek_api_key: Some("separate.key".into()),
+            iflytek_api_secret: Some("separate.secret".into()),
+            echo_cancellation: default_aec,
+            mic_noise_suppression: default_nr,
+            ..Default::default()
+        };
+        let req = StartSessionRequest {
+            cloud_provider: (plugin != saved_plugin)
+                .then(|| if plugin { "plugin" } else { "FunASR WS" }.into()),
+            cloud_endpoint: override_endpoint.clone(),
+            cloud_api_key: override_key.clone(),
+            asr_mode: Some("cloud".into()),
+            echo_cancellation: override_aec,
+            mic_noise_suppression: override_nr,
+            ..Default::default()
+        }
+        .with_defaults(cfg, Some("plugin"));
+        prop_assert_eq!(
+            req.provider_name(),
+            if plugin { "plugin" } else { "FunASR WS" }
+        );
+        prop_assert_eq!(
+            req.cloud_endpoint,
+            override_endpoint.or_else(|| Some(
+                if plugin {
+                    "separate.url"
+                } else {
+                    "default.url"
+                }
+                .into()
+            ))
+        );
+        prop_assert_eq!(
+            req.cloud_api_key,
+            override_key.or_else(|| Some(
+                if plugin {
+                    "separate.key"
+                } else {
+                    "default.key"
+                }
+                .into()
+            ))
+        );
+        prop_assert_eq!(
+            req.cloud_api_secret,
+            plugin.then(|| "separate.secret".to_owned())
+        );
+        prop_assert_eq!(req.echo_cancellation, override_aec.or(default_aec));
+        prop_assert_eq!(
+            req.mic_noise_suppression,
+            Some(override_nr.unwrap_or(default_nr))
+        );
+    }
+}
+
+#[test]
+fn all_hardware_states_report_the_first_actionable_diagnosis() {
+    use crate::audio::macos_perm::{InputHardwareState, evaluate_hardware_state};
+    // The four OS statuses and every combination of the six diagnostic flags.
+    for bits in 0..256 {
+        let state = InputHardwareState {
+            auth_status: bits & 3,
+            has_usage_desc: bits & 4 != 0,
+            clamshell_closed: bits & 8 != 0,
+            is_builtin: bits & 16 != 0,
+            is_alive: bits & 32 != 0,
+            is_muted: bits & 64 != 0,
+            volume_zero: bits & 128 != 0,
+        };
+        let expected = [
+            (matches!(state.auth_status, 1 | 2), "permission_denied"),
+            (
+                state.auth_status == 0 && !state.has_usage_desc,
+                "no_usage_desc",
+            ),
+            (!state.is_alive, "device_offline"),
+            (
+                state.is_builtin && state.clamshell_closed,
+                "clamshell_builtin_mic",
+            ),
+            (state.is_muted, "device_muted"),
+            (state.volume_zero, "volume_zero"),
+        ]
+        .into_iter()
+        .find_map(|(blocked, code)| blocked.then_some(code));
+        let actual = evaluate_hardware_state(state, "Mic");
+        assert_eq!(
+            actual.as_ref().map(|issue| issue.code),
+            expected,
+            "{state:?}"
+        );
+        if let Some(issue) = actual {
+            assert!(!issue.badge.is_empty() && !issue.message.is_empty());
+        }
+    }
+}

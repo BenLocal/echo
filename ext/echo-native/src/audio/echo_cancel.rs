@@ -116,6 +116,33 @@ impl EchoCanceller {
 mod tests {
     use super::*;
 
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn aec_preserves_render_order_even_at_partial_frame_boundaries(
+            blocks in prop::collection::vec((1usize..640,0usize..600, any::<i16>()),1..16)
+        ) {
+            let mut aec = EchoCanceller::new();
+            let mut expected = Vec::new();
+            let mut output = Vec::new();
+            for (n, r, x) in blocks {
+                let (mic, sys) = aec.process(&vec![0.0; n], &vec![x; r]);
+                expected.extend((0..n).map(|i| if i < r { x } else { 0 }));
+                prop_assert_eq!(mic.len(), sys.len());
+                output.extend(sys);
+                prop_assert!(expected.len() - output.len() < FRAME * (LOOKAHEAD_FRAMES + 1));
+            }
+            let (mic, sys) = aec.flush();
+            prop_assert_eq!(mic.len(), sys.len());
+            output.extend(sys);
+            prop_assert_eq!(output, expected);
+            prop_assert_eq!(aec.flush(), (Vec::new(), Vec::new()));
+        }
+    }
+
     #[test]
     fn reduces_a_delayed_playback_copy_and_keeps_the_mix_track_aligned() {
         let sample_count = TARGET_SAMPLE_RATE as usize * 6 + 73;
