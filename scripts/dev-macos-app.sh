@@ -92,8 +92,13 @@ fi
 cd "$ROOT"
 "$NSH" dev --server-only --port "$PORT" &
 SERVER_PID=$!
+LOG_PID=""
 
 cleanup() {
+  if [[ -n "$LOG_PID" ]]; then
+    kill "$LOG_PID" 2>/dev/null || true
+    wait "$LOG_PID" 2>/dev/null || true
+  fi
   if kill -0 "$SERVER_PID" 2>/dev/null; then
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
@@ -115,7 +120,17 @@ if [[ "$ready" -ne 1 ]]; then
   exit 1
 fi
 
-open -n -W "$APP_BUNDLE" --args \
+# LaunchServices discards stderr by default, including the IST timing trace.
+set -- -n -W
+if [[ "${ECHO_IST_TIMING:-}" == 1 ]]; then
+  log=$(mktemp "$ROOT/.nsh/dev/stderr.XXXXXX")
+  echo "EchoDev stderr: $log"
+  tail -n +1 -f "$log" &
+  LOG_PID=$!
+  set -- "$@" --env ECHO_IST_TIMING=1 --stderr "$log"
+fi
+
+open "$@" "$APP_BUNDLE" --args \
   --dev-server "ws://127.0.0.1:${PORT}/ws" \
   --name "Echo Dev" \
   --app-id "dev.echo.app.dev" \
