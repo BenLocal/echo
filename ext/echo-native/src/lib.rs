@@ -208,6 +208,27 @@ impl EchoRuntime {
     }
 }
 
+// Keep model I/O off startup and settings requests. If recording begins
+// during preload, the shared cache serializes construction of the weights.
+fn preload_sensevoice(data_dir: &std::path::Path, config: &AppConfig) {
+    if config.asr_mode != "local" || config.local_model != "sensevoice" {
+        return;
+    }
+    let data_dir = data_dir.to_owned();
+    if let Err(err) = std::thread::Builder::new()
+        .name("echo-sensevoice-preload".into())
+        .spawn(move || {
+            if let Some(assets) = asr::local::resolve_sensevoice_assets(&data_dir)
+                && let Err(err) = asr::sensevoice::SenseVoiceStreamingEngine::preload(&assets)
+            {
+                log::warn!("SenseVoice preload failed, will retry on recording: {err:#}");
+            }
+        })
+    {
+        log::warn!("Cannot start SenseVoice preload: {err}");
+    }
+}
+
 /// Echo's native audio, ASR, SQLite FTS5, and playback module.
 #[module]
 pub struct EchoNative;
@@ -218,6 +239,7 @@ impl EchoNative {
     pub async fn init() -> Result<InitResultDto, String> {
         with_runtime(move |rt| {
             let config = rt.config.lock().unwrap().clone();
+            preload_sensevoice(&rt.data_dir, &config);
             let storage = rt.db.storage_stats(&rt.data_dir)?;
             let devices = list_input_devices();
             Ok(InitResultDto {
@@ -250,6 +272,9 @@ impl EchoNative {
                 None => None,
             };
             save_config(&rt.data_dir, &config)?;
+            if current.asr_mode != config.asr_mode || current.local_model != config.local_model {
+                preload_sensevoice(&rt.data_dir, &config);
+            }
             *current = config;
             if let Some(active) = change {
                 active.set_mic_denoiser(next)?;

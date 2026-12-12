@@ -2,7 +2,7 @@
 //!
 //! Pairs Silero VAD with offline SenseVoice (`OfflineRecognizer`, `use_itn = true`,
 //! built-in punctuation enabled without extra CT-Transformer punctuation model).
-//! Periodically re-decodes the growing active speech buffer (~300ms) so Echo's
+//! Periodically re-decodes the growing active speech buffer (300–600 ms) so Echo's
 //! blue interim caption updates in place, commits stable multi-sentence prefixes
 //! early via token timestamps (`early_commit` + `0.5s` left context overlap),
 //! and splits finalized segments into clean timestamped sentences.
@@ -140,6 +140,12 @@ pub struct TimedSentence {
 }
 
 impl SenseVoiceStreamingEngine {
+    /// Populate the same model cache used by recording, without creating
+    /// per-session VAD state or emitting synthetic transcripts.
+    pub fn preload(assets: &SenseVoiceAssets) -> Result<()> {
+        load_cached_recognizer(assets).map(drop)
+    }
+
     /// Creates a new streaming SenseVoice engine sharing cached model weights.
     pub fn new(assets: SenseVoiceAssets, vad_silence_ms: u32, sink: AsrSink) -> Result<Self> {
         let recognizer = load_cached_recognizer(&assets)?;
@@ -195,6 +201,22 @@ impl SenseVoiceStreamingEngine {
     }
 
     fn partial(&mut self) {
+        // Never delay the first preview, confirmation of a stable prefix
+        // or a forced cut. Measure from the previous decode, not the moving end.
+        if self.partial_sent && self.last_candidate.is_none() && !self.near_limit() {
+            let previous = self
+                .speech_buf
+                .len()
+                .saturating_sub(self.since_partial + self.context_samples());
+            if self.since_partial < revision_interval(previous) {
+                return;
+            }
+            // Silero keeps the segment open during its silence timeout.
+            if quiet_extension(&self.speech_buf, self.since_partial) {
+                self.since_partial = 0;
+                return;
+            }
+        }
         self.since_partial = 0;
         let Some(mut decoded) = self.decode_buf() else {
             if self.near_limit() {
@@ -415,7 +437,6 @@ impl AsrEngine for SenseVoiceStreamingEngine {
         let mut pending = std::mem::take(&mut self.pending);
         pending.extend_from_slice(pcm_16k_mono);
         let (windows, tail) = pending.as_chunks::<VAD_WINDOW_SIZE>();
-        let mut need_partial = false;
 
         for window in windows {
             let window_start = self.vad_samples;
@@ -432,9 +453,6 @@ impl AsrEngine for SenseVoiceStreamingEngine {
                 }
                 self.speech_buf.extend_from_slice(window);
                 self.since_partial += window.len();
-                if self.since_partial >= PARTIAL_INTERVAL_SAMPLES {
-                    need_partial = true;
-                }
             }
 
             self.preroll.extend(window);
@@ -444,7 +462,6 @@ impl AsrEngine for SenseVoiceStreamingEngine {
             }
 
             if !self.vad.is_empty() {
-                need_partial = false;
                 self.drain_segments();
             }
         }
@@ -453,7 +470,7 @@ impl AsrEngine for SenseVoiceStreamingEngine {
         pending.drain(..consumed);
         self.pending = pending;
 
-        if need_partial && self.vad.detected() && !self.speech_buf.is_empty() {
+        if self.since_partial >= PARTIAL_INTERVAL_SAMPLES && self.vad.detected() {
             self.partial();
         }
         Ok(())
@@ -476,10 +493,34 @@ impl AsrEngine for SenseVoiceStreamingEngine {
     }
 }
 
+/// Each offline decode revisits the entire uncommitted phrase. After
+/// 2.4 seconds wait for 1/8 new audio, capped at twice the usual interval.
+pub(crate) fn revision_interval(previous: usize) -> usize {
+    (previous / 8).clamp(PARTIAL_INTERVAL_SAMPLES, 2 * PARTIAL_INTERVAL_SAMPLES)
+}
+
+fn power(samples: &[f32]) -> f32 {
+    samples.iter().map(|x| x * x).sum::<f32>() / samples.len().max(1) as f32
+}
+
+/// Skip only interim work. Keep every sample for the next revision and
+/// the final decode. Check each 32 ms frame so a short sound isn't averaged
+/// away. A low-level recording without a strong reference stays live.
+pub(crate) fn quiet_extension(audio: &[f32], added: usize) -> bool {
+    let (previous, recent) = audio.split_at(audio.len().saturating_sub(added));
+    if recent.iter().all(|&x| x == 0.0) {
+        return true;
+    }
+    // At most -60 dBFS per frame, no peak above roughly -50 dBFS,
+    // and a prior frame at least 30 dB louder than the noise ceiling.
+    recent.iter().all(|x| x.abs() <= 0.003)
+        && recent.chunks(VAD_WINDOW_SIZE).all(|f| power(f) <= 1e-6)
+        && previous.rchunks(VAD_WINDOW_SIZE).any(|f| power(f) >= 1e-3)
+}
+
 /// Restore the onset only if the last 32 ms before the VAD boundary
 /// are within 20 dB of the first 64 ms. Relative power follows mic gain.
 pub(crate) fn audible_onset(before: &[f32], speech: &[f32]) -> bool {
-    let power = |s: &[f32]| s.iter().map(|x| x * x).sum::<f32>() / s.len().max(1) as f32;
     let onset = power(&before[before.len().saturating_sub(VAD_WINDOW_SIZE)..]);
     let voice = power(&speech[..speech.len().min(VAD_WINDOW_SIZE * 2)]);
     voice > 0.0 && onset >= voice * 0.01

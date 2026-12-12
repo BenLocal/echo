@@ -1,5 +1,6 @@
 use super::sensevoice::{
-    Decoded, audible_onset, drop_context, forced_cut, join_tokens, split_sentences, stable_prefix,
+    Decoded, audible_onset, drop_context, forced_cut, join_tokens, quiet_extension,
+    revision_interval, split_sentences, stable_prefix,
 };
 use super::vad::VoiceActivityDetector;
 use super::*;
@@ -93,6 +94,35 @@ proptest! {
     }
 
     #[test]
+    fn longer_phrases_bound_revision_frequency(samples in 0usize..240_000) {
+        let interval = revision_interval(samples);
+        prop_assert!((4800..=9600).contains(&interval));
+        prop_assert!(revision_interval(samples + 1) >= interval);
+        if samples <= 38_400 {
+            prop_assert_eq!(interval, 4800);
+        } else if samples >= 76_800 {
+            prop_assert_eq!(interval, 9600);
+        }
+    }
+
+    #[test]
+    fn quiet_previews_keep_low_gain_speech_and_short_sounds(
+        frames in 10usize..33, offset in 0usize..512, noise in 0.00001f32..0.0009
+    ) {
+        let added = frames * 512;
+        let mut audio = vec![noise; 512 + added];
+        prop_assert!(!quiet_extension(&audio, added));
+        audio[..512].fill(0.1);
+        prop_assert!(quiet_extension(&audio, added));
+        audio[512 + offset] = -0.004;
+        prop_assert!(!quiet_extension(&audio, added));
+        audio[512..1024].fill(0.002);
+        prop_assert!(!quiet_extension(&audio, added));
+        audio.fill(0.0);
+        prop_assert!(quiet_extension(&audio, added));
+    }
+
+    #[test]
     fn onset_uses_recent_audio_relative_to_the_speaker(
         gain in 0.0001f32..1.0, n in 1usize..1025
     ) {
@@ -148,4 +178,21 @@ fn short_sentences_do_not_overlap_or_extend_the_recording() {
         assert_eq!(rows[2].end_ms, end.max(start));
         assert!(rows.windows(2).all(|p| p[0].end_ms == p[1].start_ms));
     }
+}
+
+#[test]
+fn preload_and_recording_share_one_build_and_retry_failed_loads() {
+    let cache = Mutex::new(None);
+    let failed = cached(&cache, "model", || anyhow::bail!("missing model"));
+    assert!(failed.is_err());
+    let ready = std::sync::Barrier::new(2);
+    let load = || {
+        ready.wait();
+        cached(&cache, "model", || Ok(())).unwrap()
+    };
+    std::thread::scope(|scope| {
+        let preload = scope.spawn(load);
+        let recording = load();
+        assert!(Arc::ptr_eq(&recording, &preload.join().unwrap()));
+    });
 }

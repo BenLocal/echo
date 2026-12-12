@@ -25,10 +25,20 @@ fn main() -> Result<()> {
         .collect::<hound::Result<Vec<_>>>()?;
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
+    if std::env::var("ECHO_BENCH_PRELOAD").is_ok_and(|v| v == "1") {
+        let preload = Instant::now();
+        SenseVoiceStreamingEngine::preload(&assets)?;
+        println!("Preload {:.3} ms", preload.elapsed().as_secs_f64() * 1000.0);
+    }
     let begin = Instant::now();
+    let vad_silence_ms = std::env::var("ECHO_BENCH_VAD_MS")
+        .ok()
+        .map(|s| s.parse::<u32>())
+        .transpose()?
+        .unwrap_or(250);
     let mut engine = SenseVoiceStreamingEngine::new(
         assets,
-        250,
+        vad_silence_ms,
         Arc::new(move |event| {
             let row = match event {
                 AsrOutput::Interim {
