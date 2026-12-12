@@ -62,12 +62,14 @@ export default function App() {
     }
   }
 
+  const offRequest = Application.on("quitRequest", app.requestQuit);
   const offQuit = Application.on("quit", async () => {
     meter(null);
     await app.finishRecordingAndSettings();
     app.disposeAppListeners();
     GlobalShortcut.unregisterAll();
     offReopen();
+    offRequest();
     offQuit();
   });
 
@@ -83,7 +85,7 @@ export default function App() {
     },
   };
   const recordItem = (active: boolean) => ({
-    label: active ? "停止录音" : "开始录音", shortcut: shortcuts.record.key, onSelect: record,
+    label: app.saving() ? "保存中…" : active ? "停止录音" : "开始录音", disabled: app.saving(), shortcut: shortcuts.record.key, onSelect: record,
   });
   const pauseItem = (paused: boolean) => ({
     label: paused ? "继续录音" : "暂停录音", shortcut: shortcuts.pause.key, onSelect: pause,
@@ -108,7 +110,7 @@ export default function App() {
 
   effect(() => {
     const state = app.recState();
-    const isActive = state !== "idle";
+    const isActive = state === "recording" || state === "paused";
     const elapsed = isActive ? app.recElapsedText() : "";
     // AppKit reapplies the title on each Tray.set. Sample the meter with the clock
     // while the title is visible so audio-level changes don't redraw it.
@@ -127,7 +129,7 @@ export default function App() {
     }
     lastTrayKey = trayKey;
 
-    const statusLabel =
+    const statusLabel = app.saving() ? "正在保存录音" :
       state === "recording"
         ? `正在录音 · ${elapsed}`
         : state === "paused"
@@ -138,7 +140,7 @@ export default function App() {
 
     Tray.set({
       icon: trayIconForBucket(bucket, traySvg, trayMode),
-      tooltip:
+      tooltip: app.saving() ? "Echo 正在保存录音" :
         state === "recording"
           ? `Echo — 录音中 ${elapsed}`
           : state === "paused"
@@ -177,7 +179,7 @@ export default function App() {
         { type: "separator" },
         {
           label: "退出 Echo",
-          onSelect: () => Application.quit(),
+          onSelect: app.requestQuit,
         },
       ],
     });
@@ -185,7 +187,7 @@ export default function App() {
 
   const hasActiveSession = computed(() => Boolean(app.activeSession()));
   effect(() => {
-    const isActive = app.recState() !== "idle";
+    const isActive = app.recState() !== "idle" && !app.saving();
     const isPaused = app.recState() === "paused";
     const hasSession = hasActiveSession();
 
@@ -274,7 +276,7 @@ export default function App() {
             app.mainWindowOpen.set(false);
             app.showToast("主窗口已隐藏，后台继续运行");
           } else {
-            Application.quit();
+            app.requestQuit();
           }
         }}
         onOpenChange={({ open }) => app.mainWindowOpen.set(open)}

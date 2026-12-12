@@ -363,6 +363,63 @@ for (let count = 1; count <= 12; count++) {
 }
 console.log("Store login preference schedules checked:", 13);
 
+// Cloud audio publication unblocks recording while the provider can still
+// revise the last sentence. Quitting must join the outstanding stop promise.
+host.startSession = start;
+host.listSessions = async () => [summary(0)];
+for (const restart of [false, true]) {
+  const tail = Promise.withResolvers();
+  let stops = 0;
+  let rows = [];
+  host.getSessionSegments = async id => id === "live" ? rows : [];
+  host.stopSession = id => {
+    stops++;
+    return id === "live" ? tail.promise : Promise.resolve({ ...summary(0), id, status: "completed" });
+  };
+  await app.startRecording(true);
+  emit("transcript_interim", { sessionId: "live", utteranceId: "tail", text: "last", startMs: 0 });
+  const stopped = app.stopRecording();
+  const repeated = app.stopRecording();
+  await tick();
+  assert.equal(app.recState(), "saving");
+  emit("audio_level", { sessionId: "live", level: 1, elapsedMs: 5000 });
+  assert.equal(app.audioLevel(), 0);
+  const saved = { ...summary(0), status: "completed", durationMs: 500 };
+  emit("session_state", { sessionId: "other", state: "audio_saved", session: { ...saved, id: "other" } });
+  await tick();
+  assert.equal(app.recState(), "saving");
+  emit("session_state", { sessionId: "live", state: "audio_saved", session: saved });
+  await Promise.all([stopped, repeated]);
+  assert.equal(stops, 1);
+  assert.equal(app.recState(), "idle");
+  assert.equal(app.recSessionId(), null);
+  assert.deepEqual(app.transcribing(), ["live"]);
+  assert.equal(app.interimText(), "last");
+  if (restart) {
+    host.startSession = async () => ({ ...summary(0), id: "next" });
+    await app.startRecording(true);
+    emit("transcript_interim", { sessionId: "next", utteranceId: "new", text: "fresh", startMs: 0 });
+  }
+  rows = [row];
+  emit("transcript_final", { utteranceId: "tail", segment: row });
+  assert.deepEqual(app.segments(), restart ? [] : rows);
+  let quit = false;
+  if (!restart) void app.finishRecordingAndSettings().then(() => { quit = true; });
+  await tick();
+  assert(!quit);
+  tail.resolve({ ...saved, segmentCount: 1 });
+  await tick();
+  assert.equal(app.sessions().find(s => s.id === "live").segmentCount, 1);
+  assert.deepEqual(app.transcribing(), []);
+  assert.equal(app.interimText(), restart ? "fresh" : "");
+  if (restart) {
+    assert.equal(app.recSessionId(), "next");
+    await app.stopRecording();
+  } else assert(quit);
+  host.startSession = start;
+}
+console.log("Cloud stop, immediate restart and quit verified");
+
 // Explicitly clearing a field is different from the initial default.
 const optional = "Extra service";
 app.optionalCloudProvider.set(optional);
@@ -407,6 +464,28 @@ try {
   else process.env.TZ = initialZone;
 }
 console.log("Store calendar boundaries checked:", 4 * 366 * 4);
+
+// A platform quit listener has a short deadline. The explicit request must
+// wait for the delayed stop exactly once, including a second quit shortcut.
+const quitTail = Promise.withResolvers();
+let quitCount = 0;
+Application.quit = () => { quitCount++; };
+host.stopSession = () => quitTail.promise;
+host.startSession = start;
+await app.startRecording(true);
+app.requestQuit();
+app.requestQuit();
+await tick();
+const quitSummary = { ...summary(0), status: "completed", durationMs: 1000 };
+emit("session_state", { sessionId: "live", state: "audio_saved", session: quitSummary });
+await tick();
+assert.equal(app.recState(), "idle");
+await app.startRecording(true);
+assert.equal(app.recSessionId(), null);
+assert.equal(quitCount, 0);
+quitTail.resolve(quitSummary);
+await tick();
+assert.equal(quitCount, 1);
 
 app.disposeAppListeners();
 assert.equal(listeners.size, 0);

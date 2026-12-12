@@ -107,7 +107,7 @@ export function buildTrayTitle(opts: {
   recState: RecState;
   elapsedText: string;
 }): TrayTitleRun[] | undefined {
-  if (opts.recState === "idle") return undefined;
+  if (opts.recState === "idle" || opts.recState === "saving") return undefined;
   const color = opts.recState === "recording" ? "#e5484d" : "#f5a623";
   return [{ text: "● ", color }, { text: opts.elapsedText }];
 }

@@ -9,7 +9,7 @@ pub mod player;
 pub mod types;
 
 use anyhow::{Context as _, ensure};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,6 +40,7 @@ struct EchoRuntime {
     db: Arc<Database>,
     config: Mutex<AppConfig>,
     recording: Mutex<Option<RecordingController>>,
+    draining: Mutex<HashSet<String>>,
     audio_test: Mutex<Option<AudioTestController>>,
     player: PlayerController,
     emitter: EventEmitter,
@@ -88,6 +89,7 @@ impl EchoRuntime {
             db,
             config,
             recording: Mutex::new(None),
+            draining: Mutex::default(),
             audio_test: Mutex::new(None),
             player: PlayerController::new(emitter.clone()),
             emitter,
@@ -159,11 +161,19 @@ impl EchoRuntime {
     }
 
     fn stop(&self, id: &str) -> anyhow::Result<SessionSummary> {
-        // Hold this guard through the final ASR flush, encode and database write.
         let mut recording = self.recording.lock().unwrap();
         if let Some(ctrl) = recording.take_if(|r| r.session_id == id) {
-            ctrl.stop(&self.db, &self.emitter)
+            if !ctrl.cloud {
+                return ctrl.stop(&self.db, &self.emitter);
+            }
+            // Cloud connections are independent. Keep the old session protected
+            // from deletion without holding the microphone lock during network I/O.
+            self.draining.lock().unwrap().insert(id.to_owned());
+            let result = ctrl.stop_with_release(&self.db, &self.emitter, || drop(recording));
+            self.draining.lock().unwrap().remove(id);
+            result
         } else {
+            ensure!(!self.draining.lock().unwrap().contains(id), "转写尚未完成");
             self.session(id)
         }
     }
@@ -173,6 +183,10 @@ impl EchoRuntime {
         ensure!(
             !recording.as_ref().is_some_and(|r| r.session_id == id),
             "请先停止当前录音后再删除会话"
+        );
+        ensure!(
+            !self.draining.lock().unwrap().contains(id),
+            "请等待最后一句转写完成"
         );
         self.player.stop();
         let Some(rel) = self.db.delete_session(id)? else {

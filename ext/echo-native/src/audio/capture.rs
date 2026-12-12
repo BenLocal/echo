@@ -38,6 +38,7 @@ enum WorkerCmd {
     EnableEchoCancellation,
     DisableEchoCancellation,
     Stop,
+    SaveBeforeCloudDrain,
 }
 
 #[derive(Clone, Copy)]
@@ -132,6 +133,7 @@ pub struct RecordingController {
     pub session_id: String,
     pub codec: String,
     pub asr_engine: String,
+    pub(crate) cloud: bool,
     pub(crate) denoising: DenoiseSession,
     paused: Arc<AtomicBool>,
     inputs: Inputs,
@@ -334,6 +336,7 @@ impl RecordingController {
             session_id,
             codec: codec.into(),
             asr_engine,
+            cloud: req.asr_mode.as_deref() == Some("cloud"),
             denoising,
             paused,
             inputs,
@@ -365,23 +368,29 @@ impl RecordingController {
         self.set_paused(false, db, emitter)
     }
 
-    /// Stops capture, flushes & encodes the single-session audio file, updates SQLite, and returns the finalized summary.
+    /// Release the device before allowing another session to start. The
+    /// caller still waits for the last transcript before reporting completion.
     pub fn stop(self, db: &Database, emitter: &EventEmitter) -> Result<SessionSummary> {
+        self.stop_with_release(db, emitter, || {})
+    }
+
+    pub(crate) fn stop_with_release(
+        self,
+        db: &Database,
+        emitter: &EventEmitter,
+        release: impl FnOnce(),
+    ) -> Result<SessionSummary> {
         drop(self.inputs);
-        let _ = self.cmd_tx.send(WorkerCmd::Stop);
-        let (rel_path, byte_size, duration_ms) = self
-            .worker
+        let cmd = if self.cloud {
+            WorkerCmd::SaveBeforeCloudDrain
+        } else {
+            WorkerCmd::Stop
+        };
+        let _ = self.cmd_tx.send(cmd);
+        release();
+        self.worker
             .join()
             .map_err(|_| anyhow::anyhow!("audio writer panicked"))??;
-        let ended_at = now_unix_ms();
-        db.finalize_session(
-            &self.session_id,
-            &rel_path,
-            byte_size,
-            ended_at,
-            duration_ms,
-            "completed",
-        )?;
         emit_session_state(emitter, &self.session_id, "stopped", None);
 
         db.get_session(&self.session_id)?
@@ -429,7 +438,8 @@ fn spawn_processing_worker(
 
             loop {
                 let cmd = rx.recv().context("audio input disconnected")?;
-                let stop = matches!(cmd, WorkerCmd::Stop);
+                let cloud = matches!(cmd, WorkerCmd::SaveBeforeCloudDrain);
+                let stop = cloud || matches!(cmd, WorkerCmd::Stop);
                 let pcm_16k = match cmd {
                     WorkerCmd::Mic { samples, system } => pipeline.process(samples, system),
                     WorkerCmd::SetMicDenoiser(next) => pipeline.set_denoiser(next),
@@ -440,7 +450,7 @@ fn spawn_processing_worker(
                         continue;
                     }
                     WorkerCmd::DisableEchoCancellation => pipeline.flush_echo(),
-                    WorkerCmd::Stop => pipeline.flush(),
+                    WorkerCmd::Stop | WorkerCmd::SaveBeforeCloudDrain => pipeline.flush(),
                 };
 
                 if !pcm_16k.is_empty() {
@@ -483,6 +493,18 @@ fn spawn_processing_worker(
                 }
 
                 if stop {
+                    let saved = writer.finalize(&data_dir, &session_id, codec).and_then(|recording| {
+                        let (path, bytes, duration) = &recording;
+                        db.finalize_session(&session_id, path, *bytes, now_unix_ms(), *duration, "completed")?;
+                        if cloud {
+                            let summary = db.get_session(&session_id)?.context("saved session missing")?;
+                            emit(&emitter, "session_state", serde_json::json!({
+                                "sessionId": session_id, "state": "audio_saved", "session": summary,
+                            }));
+                        }
+                        Ok(recording)
+                    });
+                    // Drain accepted speech even when publishing the file failed.
                     if let Err(e) = asr.finish() {
                         log::warn!("ASR finish error: {e}");
                         if asr_open {
@@ -490,11 +512,11 @@ fn spawn_processing_worker(
                                 &emitter,
                                 &session_id,
                                 "warning",
-                                Some("转写未完整结束，正在保存录音".into()),
+                                Some("转写未完整结束，请检查最后一句".into()),
                             );
                         }
                     }
-                    return writer.finalize(&data_dir, &session_id, codec);
+                    return saved;
                 }
             }
         })?;

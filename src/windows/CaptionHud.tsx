@@ -57,7 +57,7 @@ function HudIconButton(props: {
 }
 
 export function CaptionHudContent() {
-  const isActive = () => app.recState() !== "idle";
+  const isActive = () => isRec() || isPaused();
   const isRec = () => app.recState() === "recording";
   const isPaused = () => app.recState() === "paused";
   const fontSize = () => HUD_FONT_SIZES[app.hudSize()];
@@ -66,14 +66,16 @@ export function CaptionHudContent() {
   const windowSize = () => Window.get(HUD_WINDOW_ID)?.state()?.contentBounds.size ?? HUD_DEFAULT_SIZE;
 
   const statusHint = () => {
+    if (app.saving()) return "保存中";
+    if (!isActive() && app.transcriptSessionId()) return "转写中";
     if (isPaused()) return "已暂停";
     if (isRec()) return "监听中";
     return "待机";
   };
 
   const captions = computed(() => captionTail(
-    isActive() && app.recSessionId() !== app.activeSessionId() ? [] : app.segments(),
-    isActive() ? app.interimText() : "",
+    app.transcriptSessionId() && app.transcriptSessionId() !== app.activeSessionId() ? [] : app.segments(),
+    app.transcriptSessionId() ? app.interimText() : "",
   ));
   const scroll = signal<ScrollRef | null>(null);
   const viewport = signal({ width: 0, height: 0 });

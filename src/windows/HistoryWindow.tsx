@@ -117,7 +117,7 @@ function HighlightedText(props: { text: string; baseColor: () => string }) {
 }
 
 function Sidebar() {
-  const isRecActive = () => app.recState() !== "idle";
+  const isRecActive = () => app.recState() !== "idle" && !app.saving();
 
   return (
     <View
@@ -155,7 +155,7 @@ function Sidebar() {
       {/* Primary Recording Action Row */}
       <View class="flex-row items-center gap-1.5">
         <Button
-          testID="record-btn"
+          testID="record-btn" disabled={app.saving()}
           onPress={() => void (isRecActive() ? app.stopRecording() : app.startRecording(false))}
           class="flex-1 h-8 rounded-[6px] flex-row items-center justify-center gap-[7px]"
           style={{
@@ -173,7 +173,7 @@ function Sidebar() {
             class="text-[12.5px] font-medium"
             style={{ color: isRecActive() ? colors().rec : colors().canvas }}
           >
-            {isRecActive() ? "停止录音" : "开始录音"}
+            {app.saving() ? "保存中…" : isRecActive() ? "停止录音" : "开始录音"}
           </Text>
         </Button>
 
@@ -252,7 +252,7 @@ function Sidebar() {
                   }}
                 >
                   <View class="flex-row items-center gap-1.5">
-                    <If when={isLive()}>
+                    <If when={isLive() && !app.saving()}>
                       {() => (
                         <View
                           class="w-1.5 h-1.5 rounded-full bg-destructive"
@@ -299,7 +299,10 @@ function Sidebar() {
                     )}
                   </If>
                 </Button>
-                <If when={!isLive()}>
+                <If when={app.transcribing().includes(sess().id)}>
+                  {() => <Text class="text-[11px] text-muted-foreground mr-1.5">转写中</Text>}
+                </If>
+                <If when={!isLive() && !app.transcribing().includes(sess().id)}>
                   {() => (
                     <Button
                       testID={`session-delete-${sess().id}`}
@@ -336,7 +339,7 @@ function EmptyWorkspace() {
       </Text>
       <View class="flex-row gap-2.5 mt-1">
         <Button
-          testID="empty-record-btn"
+          testID="empty-record-btn" disabled={app.recState() !== "idle"}
           onPress={() => void app.startRecording(false)}
           class="h-8.5 px-3.5 rounded-[6px] bg-foreground flex-row items-center gap-[7px]"
         >
@@ -654,7 +657,7 @@ function SessionWorkspace() {
         estimatedItemSize={41}
         keyExtractor={(seg) => String(seg.id)}
         footer={() => (
-          <If when={isThisSessionLive() && Boolean(app.interimText())}>
+          <If when={app.transcriptSessionId() === session().id && Boolean(app.interimText())}>
             {() => (
               <View
                 testID="live-interim-row"

@@ -18,7 +18,7 @@ import {
 } from "./timeline";
 
 export type SettingsTab = "general" | "audio" | "asr" | "storage";
-export type RecState = "idle" | "recording" | "paused";
+export type RecState = "idle" | "recording" | "paused" | "saving";
 export type HudSize = "sm" | "md" | "lg";
 export type ExportFormat = "md" | "srt" | "txt";
 
@@ -133,6 +133,12 @@ export const waveformBars = signal<number[]>(new Array(136).fill(0.14));
 // Recording signals
 export const recState = signal<RecState>("idle");
 export const recSessionId = signal<string | null>(null);
+export const saving = () => recState() === "saving";
+export const transcribing = signal<string[]>([]);
+const lastStopped = signal<string | null>(null);
+export const transcriptSessionId = () => recSessionId() ?? lastStopped();
+const drains = new Set<Promise<void>>();
+let audioSaved: ((session: SessionSummary) => void) | null = null;
 const recElapsedSeconds = signal(0);
 export const recElapsedText = computed(() => formatTime(recElapsedSeconds() * 1000, false));
 export const audioLevel = signal<number>(0);
@@ -401,12 +407,14 @@ export function updateSearchQuery(value: string) {
 }
 
 const enqueueRecording = commandQueue();
+let quitting = false;
 
 function recordingCommand(message: string, run: () => Promise<void>) {
   return enqueueRecording(run).catch((err) => showToast(message + "：" + (err as Error).message));
 }
 
 export function startRecording(simulateInput = false) {
+  if (quitting) return Promise.resolve();
   return recordingCommand("无法开始录音", async () => {
     if (recState() !== "idle") return;
     if (asrMode() === "cloud" && !cloudProviderSupported()) {
@@ -447,6 +455,7 @@ export function startRecording(simulateInput = false) {
     } else beginSearch();
     resetTranscript();
     recElapsedSeconds.set(0);
+    lastStopped.set(null);
     recSessionId.set(created.id);
     recState.set("recording");
     for (const deliver of pending) deliver();
@@ -455,29 +464,74 @@ export function startRecording(simulateInput = false) {
   });
 }
 
+async function finishTranscript(sid: string, completion: Promise<SessionSummary>) {
+  try {
+    const final = await completion;
+    sessionRevision++;
+    updateSession(sid, old => ({ ...old, segmentCount: final.segmentCount, bookmarkCount: final.bookmarkCount }));
+    if (activeSessionId() === sid) await selectSession(sid);
+  } catch (error) {
+    showToast("录音已保存，转写收尾失败：" + (error as Error).message);
+  } finally {
+    transcribing.update(ids => ids.filter(id => id !== sid));
+    if (lastStopped() === sid) {
+      lastStopped.set(null);
+      resetTranscript();
+    }
+  }
+}
+
 export function stopRecording() {
   return recordingCommand("停止录音失败", async () => {
     const sid = recSessionId();
     if (!sid) return;
-    // Native stop takes ownership of the controller even if encoding fails.
-    // Leave the partial file for recovery but do not keep a phantom recording.
+    recState.set("saving");
+    audioLevel.set(0);
+
+    // Release the command queue when audio is safe. The original native
+    // promise still owns the cloud connection until its final words arrive.
+    const ready = new Promise<{ session: SessionSummary; pending: boolean }>(resolve => {
+      audioSaved = session => { if (session.id === sid) resolve({ session, pending: true }); };
+    });
     try {
-      const finalized = await EchoNative.stopSession(sid);
+      const completion = EchoNative.stopSession(sid);
+      const { session: saved, pending } = await Promise.race([
+        ready, completion.then(session => ({ session, pending: false })),
+      ]);
       sessionRevision++;
-      updateSession(sid, () => finalized);
+      updateSession(sid, () => saved);
+      showToast("已停止并保存");
+      if (pending) {
+        lastStopped.set(sid);
+        transcribing.update(ids => [...ids, sid]);
+        const drain = finishTranscript(sid, completion).finally(() => drains.delete(drain));
+        drains.add(drain);
+      }
     } finally {
       recState.set("idle");
       recSessionId.set(null);
-      resetTranscript();
-      audioLevel.set(0);
+      audioSaved = null;
+      if (!lastStopped()) resetTranscript();
     }
     await Promise.all([activeSessionId() === sid && selectSession(sid), refreshStorageAndModels()]);
-    showToast("已停止并保存");
   });
 }
 
 export async function finishRecordingAndSettings() {
   await Promise.all([stopAudioTest(), stopRecording(), enqueueLogin(() => pendingConfigSave)]);
+  await Promise.all([...drains]);
+}
+
+// NSH gives quit listeners only 200 ms. Handle user requests before that
+// deadline starts so a slow provider can still deliver its last sentence.
+export function requestQuit() {
+  if (quitting) return;
+  quitting = true;
+  void finishRecordingAndSettings().then(() => Application.quit()).catch(error => {
+    quitting = false;
+    Application.cancelQuitRequest();
+    showToast("退出前保存失败：" + String(error));
+  });
 }
 
 export function togglePauseRecording() {
@@ -733,6 +787,7 @@ const beginTest = latestRequest();
 let closingTest = Promise.resolve();
 
 export function startAudioTest(target = micDevice()) {
+  if (quitting) return Promise.resolve();
   const current = beginTest();
   audioTestError.set(null);
   audioTestMeter.set(quiet);
@@ -810,14 +865,14 @@ async function registerListeners() {
       updateSession(sid, withProgress);
     }),
     on<{ utteranceId: string; sessionId: string; text: string; startMs: number }>("transcript_interim", (ev) => {
-      if (ev.sessionId === recSessionId() && !finalizedUtterances.has(ev.utteranceId)) {
+      if (ev.sessionId === transcriptSessionId() && !finalizedUtterances.has(ev.utteranceId)) {
         interimUtteranceId = ev.utteranceId;
         interimText.set(ev.text);
         interimStartMs.set(ev.startMs);
       }
     }),
     on<{ utteranceId: string; segment: SegmentDto }>("transcript_final", (ev) => {
-      if (ev.segment.sessionId !== recSessionId()) return;
+      if (ev.segment.sessionId !== transcriptSessionId()) return;
       // A final can overtake its interim on a different subscription.
       finalizedUtterances.add(ev.utteranceId);
       if (ev.utteranceId === interimUtteranceId) {
@@ -831,7 +886,8 @@ async function registerListeners() {
       liveDuration = Math.max(liveDuration, seg.endMs);
       updateSession(seg.sessionId, withProgress);
     }),
-    on<{ sessionId: string; state: string; message?: string | null }>("session_state", (ev) => {
+    on<{ sessionId: string; state: string; message?: string | null; session?: SessionSummary }>("session_state", (ev) => {
+      if (ev.state === "audio_saved" && ev.session?.id === ev.sessionId) audioSaved?.(ev.session);
       if ((ev.state === "error" || ev.state === "warning") && ev.message) {
         showToast(ev.message);
       }

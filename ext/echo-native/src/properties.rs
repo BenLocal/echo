@@ -230,3 +230,101 @@ fn all_hardware_states_report_the_first_actionable_diagnosis() {
         }
     }
 }
+
+#[test]
+fn cloud_tail_does_not_hold_the_microphone_or_delay_audio_publication() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use tungstenite::Message;
+
+    let tmp = TempDir::new().unwrap();
+    let mut rt = EchoRuntime::open(tmp.path().to_owned()).unwrap();
+    let (notify, saved) = mpsc::channel();
+    rt.emitter = Arc::new(move |event| {
+        if event.topic == "session_state" && event.json.contains("audio_saved") {
+            notify.send(event.json).unwrap();
+        }
+    });
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}", server.local_addr().unwrap());
+    let (audio, received) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let timeout = Duration::from_secs(4);
+    let peer = std::thread::spawn(move || {
+        let (stream, _) = server.accept().unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        let mut bytes = 0;
+        loop {
+            match socket.read().unwrap() {
+                Message::Binary(chunk) => {
+                    if bytes == 0 {
+                        audio.send(()).unwrap();
+                    }
+                    bytes += chunk.len();
+                }
+                Message::Text(v) if v.contains("CloseStream") => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        wait.recv_timeout(timeout).unwrap();
+        socket
+            .send(Message::Text(
+                r#"{"channel":{"alternatives":[{"transcript":"late final"}]},"is_final":true}"#
+                    .into(),
+            ))
+            .unwrap();
+        socket.close(None).unwrap();
+        bytes
+    });
+    let local = || StartSessionRequest {
+        simulate_input: Some(true),
+        asr_mode: Some("local".into()),
+        ..Default::default()
+    };
+    let id = rt
+        .start(StartSessionRequest {
+            asr_mode: Some("cloud".into()),
+            cloud_provider: Some("Deepgram WS".into()),
+            cloud_endpoint: Some(url),
+            ..local()
+        })
+        .unwrap()
+        .id;
+    received.recv_timeout(timeout).unwrap();
+    std::thread::scope(|scope| {
+        let start = Instant::now();
+        let stop = scope.spawn(|| rt.stop(&id));
+        let data = saved.recv_timeout(timeout).unwrap();
+        let elapsed = start.elapsed();
+        let event: serde_json::Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(event["sessionId"], id);
+        assert_eq!(event["session"]["status"], "completed");
+        let s = rt.session(&id).unwrap();
+        assert!(tmp.path().join(&s.audio_path).is_file());
+        assert!(rt.delete(&id).is_err());
+        let next = rt.start(local()).unwrap();
+        assert!(!stop.is_finished());
+        eprintln!(
+            "Published {elapsed:?}, restarted after {:?}",
+            start.elapsed()
+        );
+        release.send(()).unwrap();
+        let summary = stop.join().unwrap().unwrap();
+        assert_eq!(summary.id, id);
+        assert_eq!(summary.duration_ms, peer.join().unwrap() as i64 / 32);
+        let late = |id| {
+            rt.db
+                .get_session_segments(id)
+                .unwrap()
+                .iter()
+                .filter(|row| row.text == "late final")
+                .count()
+        };
+        assert_eq!(late(&id), 1);
+        assert_eq!(late(&next.id), 0);
+        assert_eq!(rt.session(&next.id).unwrap().status, "recording");
+        rt.stop(&next.id).unwrap();
+        assert!(rt.delete(&id).unwrap());
+    });
+}

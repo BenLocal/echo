@@ -223,6 +223,10 @@ describe("Echo desktop application", () => {
     expect(disabled.length).toBeGreaterThan(enabled.length);
     await app.press("id:hud-stop-btn");
     await app.waitFor("id:session-delete-" + created.id);
+    expect(app.shows("id:hud-stop-btn")).toBe(false);
+    expect(app.shows("id:hud-pause-btn")).toBe(false);
+    expect(app.shows("id:hud-timer")).toBe(false);
+
     await app.press("id:hud-hide-btn");
     const finalSegs = await EchoNative.getSessionSegments(created.id);
 

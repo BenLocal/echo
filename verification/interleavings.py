@@ -84,6 +84,8 @@ class Recorder:
     row: bool = True
     file: bool = False
     finalized: bool = False
+    draining: bool = False
+    tail_stored: bool = False
     delete_allowed: bool = False
     removed: bool = False
 
@@ -95,8 +97,14 @@ def recording_step(state, actor, op):
         return replace(state, file=True)
     if op == "finalize":
         return replace(state, finalized=state.row)
+    if op == "protect":
+        return replace(state, draining=True)
+    if op == "last-words":
+        return replace(state, tail_stored=state.row)
+    if op == "unprotect":
+        return replace(state, draining=False)
     if op == "check":
-        return replace(state, delete_allowed=not state.active)
+        return replace(state, delete_allowed=not state.active and not state.draining)
     if op == "delete-row":
         if state.delete_allowed:
             return replace(state, row=False, removed=True)
@@ -247,6 +255,18 @@ def check_interleavings():
     stop = "acquire take publish finalize release".split()
     delete = "acquire check delete-row unlink release".split()
     explore([stop, delete], Recorder(), recording_step, protected_session)
+
+    # A new capture may acquire the microphone while the old connection drains.
+    # Deleting the saved session must wait until the last insert commits.
+    def protects_tail(state, done):
+        return (protected_session(state, done)
+                and (not state.removed or state.tail_stored)
+                and (not done or (state.tail_stored and not state.draining)))
+
+    cloud = "acquire take protect release publish finalize last-words unprotect".split()
+    explore([cloud, delete], Recorder(), recording_step, protects_tail)
+    early = "acquire take protect release publish finalize unprotect last-words".split()
+    explore([early, delete], Recorder(), recording_step, protects_tail, expect_counterexample=True)
 
     # One read unit per operation. A read blocks while both buffers are empty
     # and the sender is live. The extra read must observe EOF before join.
