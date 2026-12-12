@@ -1,5 +1,5 @@
 use super::sensevoice::{
-    Decoded, drop_context, forced_cut, join_tokens, split_sentences, stable_prefix,
+    Decoded, audible_onset, drop_context, forced_cut, join_tokens, split_sentences, stable_prefix,
 };
 use super::vad::VoiceActivityDetector;
 use super::*;
@@ -49,7 +49,7 @@ proptest! {
     #[test]
     fn stable_prefix_and_remaining_context_reconstruct_the_text(
         left in "[中文a-z😀]{1,18}", sign in "[。，!；?]{1,4}",
-        right in "[你好a-z😀]{1,18}", step_ms in 180u16..550
+        right in "[你好a-z😀]{1,18}", step_ms in 21u16..550
     ) {
         let text = format!("{left}{sign}{right}");
         let tokens = text.chars().map(|c| c.to_string()).collect::<Vec<_>>();
@@ -61,6 +61,8 @@ proptest! {
         prop_assert_eq!(&stable, &forced);
         prop_assert_eq!(&stable.text, &format!("{left}{sign}"));
         let n = stable.text.chars().count();
+        prop_assert_eq!(stable.token_count, n);
+        prop_assert_eq!(join_tokens(&tokens[stable.token_count..]), right);
         prop_assert!(times[n - 1] <= stable.cut_secs && stable.cut_secs < times[n]);
         prop_assert!(stable_prefix(&tokens, &times[1..]).is_none());
         prop_assert!(forced_cut(&tokens, &times[1..], 0.0).is_none());
@@ -72,6 +74,36 @@ proptest! {
         let suffix = drop_context(decoded, stable.cut_secs).unwrap();
         prop_assert_eq!(suffix.tokens.len(), suffix.timestamps.len());
         prop_assert_eq!(stable.text + &suffix.text, text);
+    }
+
+    #[test]
+    fn shifted_separator_does_not_repeat_or_consume_the_next_word(
+        sign in "[。，!；?]{1,4}", right in "[你好a-z😀]{1,18}", gap_ms in 0u16..20
+    ) {
+        let tokens = ["你", "，", "好"].map(str::to_owned);
+        let times = [0.0, 0.5, 0.5 + f32::from(gap_ms) / 1000.0];
+        prop_assert!(stable_prefix(&tokens, &times).is_none());
+
+        let text = format!("你{sign}{right}");
+        let tokens = text.chars().map(|c| c.to_string()).collect::<Vec<_>>();
+        let timestamps = (0..tokens.len()).map(|i| 0.48 + i as f32 * 0.06).collect();
+        let suffix = drop_context(Decoded { text, tokens, timestamps }, 0.5).unwrap();
+        prop_assert_eq!(suffix.text, right);
+        prop_assert_eq!(suffix.tokens.len(), suffix.timestamps.len());
+    }
+
+    #[test]
+    fn onset_uses_recent_audio_relative_to_the_speaker(
+        gain in 0.0001f32..1.0, n in 1usize..1025
+    ) {
+        let voice = vec![gain; n];
+        let mut before = vec![gain; 1024];
+        before[512..].fill(gain * 0.01);
+        prop_assert!(!audible_onset(&before, &voice));
+        before[512..].fill(gain * 0.2);
+        prop_assert!(audible_onset(&before, &voice));
+        prop_assert!(!audible_onset(&[], &voice));
+        prop_assert!(!audible_onset(&before, &[0.0; 512]));
     }
 
     #[test]

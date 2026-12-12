@@ -91,6 +91,9 @@ fn main() -> Result<()> {
         ms(end - work),
         ms(end - drain)
     );
+    if std::env::var_os("ECHO_BENCH_EVENTS").is_some() {
+        println!("{}", serde_json::to_string(&*events)?);
+    }
     let hash = ring::digest::digest(&ring::digest::SHA256, &serde_json::to_vec(&*events)?);
     println!("Events {hash:?}");
     Ok(())

@@ -122,6 +122,7 @@ pub(crate) struct Decoded {
 pub(crate) struct Commit {
     pub text: String,
     pub cut_secs: f32,
+    pub token_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,7 +161,10 @@ impl SenseVoiceStreamingEngine {
         })
     }
 
-    fn emit_partial(&mut self, text: String, start_ms: i64, end_ms: i64) {
+    fn emit_partial(&mut self, text: String) {
+        let start_ms = samples_to_ms(self.buf_start.max(self.committed_until));
+        let end_ms = samples_to_ms(self.buf_start + self.speech_buf.len() as u64);
+        self.partial_sent = true;
         (self.sink)(AsrOutput::Interim {
             utterance_id: self.current_utterance_id.clone(),
             text,
@@ -205,11 +209,18 @@ impl SenseVoiceStreamingEngine {
         let agreed = candidate.as_ref().map(|c| &c.text) == self.last_candidate.as_ref();
         match candidate {
             Some(commit) if agreed => {
+                // The same inference already contains the uncommitted words. Their
+                // timestamps refer to the old buffer, so re-decode for forced cuts.
+                let first = commit.token_count;
                 self.commit_early(commit);
-                match self.decode_buf() {
-                    Some(rest) => decoded = rest,
-                    None => return,
+                if !self.near_limit() {
+                    self.emit_partial(join_tokens(&decoded.tokens[first..]));
+                    return;
                 }
+                let Some(rest) = self.decode_buf() else {
+                    return;
+                };
+                decoded = rest;
             }
             other => self.last_candidate = other.map(|c| c.text),
         }
@@ -227,6 +238,7 @@ impl SenseVoiceStreamingEngine {
                 forced_cut(&decoded.tokens, &decoded.timestamps, min_cut).unwrap_or(Commit {
                     text: decoded.text.clone(),
                     cut_secs: len,
+                    token_count: decoded.tokens.len(),
                 });
             self.commit_early(commit);
             match self.decode_buf() {
@@ -235,12 +247,7 @@ impl SenseVoiceStreamingEngine {
             }
         }
 
-        let start_sample = self.buf_start.max(self.committed_until);
-        let end_sample = self.buf_start + self.speech_buf.len() as u64;
-        let start_ms = samples_to_ms(start_sample);
-        let end_ms = samples_to_ms(end_sample);
-        self.emit_partial(decoded.text, start_ms, end_ms);
-        self.partial_sent = true;
+        self.emit_partial(decoded.text);
     }
 
     fn commit_early(&mut self, commit: Commit) {
@@ -284,9 +291,22 @@ impl SenseVoiceStreamingEngine {
                 let skip =
                     (self.committed_until.saturating_sub(seg_start) as usize).min(samples.len());
                 let from = skip.saturating_sub(COMMIT_OVERLAP_SAMPLES);
-                let pieces = self.decode_bounded(&samples[from..], skip - from);
-
-                let at_ms = |offset: usize| samples_to_ms(seg_start + (from + offset) as u64);
+                // Silero can start inside the first syllable. Reuse interim
+                // pre-roll without crossing the previous segment.
+                let onset = seg_start.saturating_sub(self.buf_start) as usize;
+                let lead = onset.min(seg_start.saturating_sub(self.committed_until) as usize);
+                let (audio, lead) = if lead > 0
+                    && onset + samples.len() <= self.speech_buf.len()
+                    && audible_onset(&self.speech_buf[onset - lead..onset], samples)
+                {
+                    (&self.speech_buf[onset - lead..onset + samples.len()], lead)
+                } else {
+                    (&samples[from..], 0)
+                };
+                let pieces = self.decode_bounded(audio, skip - from);
+                let at_ms = |offset: usize| {
+                    samples_to_ms(seg_start + (from + offset.saturating_sub(lead)) as u64)
+                };
                 let mut emitted = false;
 
                 for piece in pieces {
@@ -303,7 +323,7 @@ impl SenseVoiceStreamingEngine {
                         utterance_id: uid,
                         text: String::new(),
                         start_ms: at_ms(skip - from),
-                        end_ms: at_ms(samples.len() - from),
+                        end_ms: samples_to_ms(seg_end),
                     });
                 }
 
@@ -406,6 +426,9 @@ impl AsrEngine for SenseVoiceStreamingEngine {
                 if self.speech_buf.is_empty() {
                     self.buf_start = window_start.saturating_sub(self.preroll.len() as u64);
                     self.speech_buf.extend(&self.preroll);
+                    // Silero already confirmed 250 ms of speech in the pre-roll.
+                    // Count up to one third of an interval towards the first preview.
+                    self.since_partial = self.preroll.len().min(PARTIAL_INTERVAL_SAMPLES / 3);
                 }
                 self.speech_buf.extend_from_slice(window);
                 self.since_partial += window.len();
@@ -439,6 +462,9 @@ impl AsrEngine for SenseVoiceStreamingEngine {
     fn finish(&mut self) -> Result<()> {
         if !self.pending.is_empty() {
             let tail = std::mem::take(&mut self.pending);
+            if !self.speech_buf.is_empty() {
+                self.speech_buf.extend_from_slice(&tail);
+            }
             self.vad.accept_waveform(&tail);
             self.vad_samples += tail.len() as u64;
         }
@@ -448,6 +474,15 @@ impl AsrEngine for SenseVoiceStreamingEngine {
         self.since_partial = 0;
         Ok(())
     }
+}
+
+/// Restore the onset only if the last 32 ms before the VAD boundary
+/// are within 20 dB of the first 64 ms. Relative power follows mic gain.
+pub(crate) fn audible_onset(before: &[f32], speech: &[f32]) -> bool {
+    let power = |s: &[f32]| s.iter().map(|x| x * x).sum::<f32>() / s.len().max(1) as f32;
+    let onset = power(&before[before.len().saturating_sub(VAD_WINDOW_SIZE)..]);
+    let voice = power(&speech[..speech.len().min(VAD_WINDOW_SIZE * 2)]);
+    voice > 0.0 && onset >= voice * 0.01
 }
 
 fn is_sentence_end(token: &str) -> bool {
@@ -479,7 +514,16 @@ fn prefix_commit(tokens: &[String], timestamps: &[f32], end: usize) -> Option<Co
     let cut_secs = (timestamps[end + 1] - CUT_MARGIN_SECS)
         .max(timestamps[end])
         .max(0.0);
-    Some(Commit { text, cut_secs })
+    // If the overlap filter would swallow the next word, wait for a
+    // clearer boundary instead of irreversibly committing this prefix.
+    if timestamps[end + 1] <= cut_secs + CONTEXT_TOL_SECS {
+        return None;
+    }
+    Some(Commit {
+        text,
+        cut_secs,
+        token_count: end + 1,
+    })
 }
 
 pub(crate) fn forced_cut(tokens: &[String], timestamps: &[f32], min_secs: f32) -> Option<Commit> {
@@ -506,6 +550,8 @@ pub(crate) fn drop_context(decoded: Decoded, context_secs: f32) -> Option<Decode
         .timestamps
         .iter()
         .position(|&t| t > context_secs + CONTEXT_TOL_SECS)?;
+    // The overlap may move an already committed separator past the cut.
+    let first = (first..decoded.tokens.len()).find(|&i| !is_sentence_end(&decoded.tokens[i]))?;
     let tokens = decoded.tokens[first..].to_vec();
     let text = join_tokens(&tokens);
     if text.chars().all(|c| is_punct(c) || c.is_whitespace()) {
