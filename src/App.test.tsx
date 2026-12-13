@@ -112,6 +112,20 @@ describe("Echo desktop application", () => {
     await app.press("id:settings-tab-asr");
     await app.waitUntil(() => app.texts().some((t) => t.includes("语音转写设置")));
 
+    const models = await EchoNative.listLocalModels();
+    for (const model of models.slice().reverse()) {
+      expect(app.shows("id:download-" + model.id)).toBe(!model.downloaded);
+      if (!model.downloaded) {
+        const button = app.layout("id:download-" + model.id)!;
+        expect(button.width).toBeGreaterThan(0);
+        expect(button.clipped || button.hidden).toBe(false);
+      }
+      await app.press("id:select-" + model.id);
+      const label = model.name + (model.downloaded ? "" : "（未安装）");
+      await app.waitUntil(() => app.texts().filter((t) => t === label).length === (model.downloaded ? 2 : 1));
+      expect((await EchoNative.getConfig()).localModel).toBe(model.id);
+    }
+
     await app.drag("label:VAD 断句静默阈值", { x: 48 });
     const vad = (await EchoNative.getConfig()).vadSilenceMs;
     expect(vad).toBeGreaterThan(1000);
@@ -124,6 +138,33 @@ describe("Echo desktop application", () => {
 
     await app.press("id:settings-back-btn");
     await app.waitUntil(() => !app.shows("id:settings-view"));
+  });
+
+  test("missing model downloads independently of selection and supports retry", async () => {
+    const before = (await EchoNative.getConfig()).localModel;
+    const models = (await EchoNative.listLocalModels()).map((m) => ({ ...m, downloaded: false }));
+    let calls = 0;
+    const app = await open("./App.tsx", {
+      platform: "macos", width: 1120, height: 740,
+      modules: { "echo-native": {
+        "EchoNative.listLocalModels": () => models,
+        "EchoNative.downloadLocalModel": async (id: string) => {
+          if (++calls === 1) throw new Error("offline");
+          models.find((m) => m.id === id)!.downloaded = true;
+        },
+      } },
+    });
+    await app.waitFor("id:open-settings-btn");
+    await app.press("id:open-settings-btn");
+    await app.press("id:settings-tab-asr");
+    await app.waitFor("id:download-paraformer");
+    await app.press("id:download-paraformer");
+    await app.waitUntil(() => app.texts().includes("重试"));
+    await app.press("id:download-paraformer");
+    await app.waitUntil(() => app.texts().includes("已安装"));
+    expect(calls).toBe(2);
+    expect(app.shows("id:download-paraformer")).toBe(false);
+    expect((await EchoNative.getConfig()).localModel).toBe(before);
   });
 
   test("switching providers keeps rapidly entered credentials in their own fields", async () => {

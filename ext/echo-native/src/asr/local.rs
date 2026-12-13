@@ -13,6 +13,8 @@ use crate::asr::{AsrEngine, AsrOutput, AsrSink};
 use crate::audio::resampler::TARGET_SAMPLE_RATE;
 use crate::types::LocalModelDto;
 
+pub(crate) mod download;
+
 const SENSEVOICE_NAME: &str = "SenseVoice Small";
 const PARAFORMER_NAME: &str = "Paraformer Streaming";
 const VAD_FALLBACK_NAME: &str = "VAD 回退（仅检测语音）";
@@ -132,12 +134,7 @@ pub fn resolve_paraformer_assets(data: &Path) -> Option<ParaformerAssets> {
 }
 
 pub fn list_local_models(data: &Path, active: &str) -> Vec<LocalModelDto> {
-    let card = |id: &str,
-                name: &str,
-                description: &str,
-                size: &str,
-                folder: &str,
-                model: Option<PathBuf>| {
+    let card = |id: &str, name: &str, description: &str, folder: &str, model: Option<PathBuf>| {
         let path = model
             .as_ref()
             .and_then(|m| m.parent())
@@ -147,7 +144,7 @@ pub fn list_local_models(data: &Path, active: &str) -> Vec<LocalModelDto> {
             id: id.into(),
             name: name.into(),
             description: description.into(),
-            size_label: size.into(),
+            size_label: download::size_label(id),
             downloaded: model.is_some(),
             active: active == id,
             path: path.to_string_lossy().into_owned(),
@@ -158,7 +155,6 @@ pub fn list_local_models(data: &Path, active: &str) -> Vec<LocalModelDto> {
             "sensevoice",
             SENSEVOICE_NAME,
             "离线模型实时纠错 · 内置标点 (Silero VAD + SenseVoice)",
-            "228 MB",
             SV_DIR,
             resolve_sensevoice_assets(data).map(|a| a.model),
         ),
@@ -166,7 +162,6 @@ pub fn list_local_models(data: &Path, active: &str) -> Vec<LocalModelDto> {
             "paraformer",
             PARAFORMER_NAME,
             "原生流式连续转写 · 低延迟无额外标点模型",
-            "195 MB",
             PF_DIR,
             resolve_paraformer_assets(data).map(|a| a.encoder),
         ),

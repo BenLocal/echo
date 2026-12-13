@@ -47,6 +47,12 @@ echo/
 - Rust 工具链（支持 `edition = 2024` 的 `rustc` / `cargo`）
 - macOS 需授予麦克风权限（`NSMicrophoneUsageDescription` 已写入 `nsh.json`）；Linux 建议具备 PipeWire / ALSA 音频环境。
 
+## 本地转写模型
+
+在「设置 → 转写 → 本地离线」中，点击 SenseVoice Small 或 Paraformer Streaming 旁的「下载」。进度条显示整个模型的下载百分比，文件通过校验后显示「已安装」。下载失败时可点击「重试」。下载不会改变当前选择，也不会切换正在录音的引擎。
+
+权重和词表来自 Hugging Face，SenseVoice 另从 GitHub 下载 Silero VAD。文件保存在应用数据目录的 `models` 下。选中的模型尚未安装时，录音只检测语音活动，不生成转写文字。
+
 ## 麦克风降噪
 
 在「设置 → 音频 → 麦克风降噪」可以开启 GTCRN。录音期间切换会更新当前会话的音频处理。[本地模型及其校验方法](assets/gtcrn/README.md)随应用源码提供，麦克风先降噪再混音，录音和转写均使用处理后的音频。

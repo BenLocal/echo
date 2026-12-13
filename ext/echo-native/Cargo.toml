@@ -26,6 +26,7 @@ log = "0.4"
 ring = "0.17"
 directories = "6.0.0"
 url = "2.5"
+ureq = "2.12"
 tungstenite = { version = "0.26.2", features = ["native-tls"] }
 tempfile = "3.27"
 sonora = "0.3.0"

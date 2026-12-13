@@ -2,7 +2,7 @@ import { Clipboard, Scroll, Text, View, effect, signal, type JSX } from "nsh";
 import { shortcuts } from "../shortcuts";
 import { NumberSlider } from "../components/NumberSlider";
 import { Button, Input, Switch } from "nsh/base";
-import { EchoNative, type AppConfig, type AudioDeviceDto } from "echo-native";
+import { EchoNative, type AppConfig, type AudioDeviceDto, type LocalModelDto } from "echo-native";
 import { SvgIcon, type IconName } from "../components/Icons";
 import * as app from "../store/app";
 import { FINAL_COLOR_SWATCHES, HUD_FONT_SIZES, PENDING_COLOR_SWATCHES } from "../store/theme";
@@ -36,10 +36,10 @@ function SettingsAction(props: { label: string; run: () => void; testID?: string
   );
 }
 
-function OptionCard(props: RowLabel & { selected: boolean; onPress: () => void; device?: boolean; children: JSX.Element }) {
+function OptionCard(props: RowLabel & { testID?: string; selected: boolean; onPress: () => void; device?: boolean; children: JSX.Element }) {
   return (
     <Button
-      onPress={props.onPress}
+      onPress={props.onPress} testID={props.testID}
       class={`flex-row items-center justify-between rounded-[7px] border ${props.device ? "px-3 py-2.5" : "p-3"}`}
       style={{ borderColor: props.selected ? colors().fg : colors().border, backgroundColor: props.selected ? colors().surfaceActive : colors().surface }}
       hoverStyle={{ backgroundColor: colors().surfaceHover }}
@@ -334,7 +334,63 @@ function CloudInput(props: {
   );
 }
 
+function scanModels() {
+  void app.refreshLocalModels().catch(() => app.showToast("无法检测本地模型"));
+}
+
+function ModelCard(props: { model: () => LocalModelDto }) {
+  const model = props.model;
+  const downloading = () => app.modelDownload()?.id === model().id;
+  const percent = () => {
+    const progress = app.modelDownload();
+    return progress?.total ? Math.floor(progress.received * 100 / progress.total) : 0;
+  };
+  return (
+    <View class="flex-row items-center gap-3">
+      <View class="flex-1 gap-1">
+        <OptionCard
+          testID={`select-${model().id}`} label={model().name} desc={model().description} selected={app.localModel() === model().id}
+          onPress={() => {
+            void app.persistConfig({ localModel: model().id === "paraformer" ? "paraformer" : "sensevoice" });
+            scanModels();
+          }}
+        >
+          <View class="items-end gap-[3px]">
+            <Text class="font-mono text-[11px] text-muted-foreground">{model().sizeLabel}</Text>
+            <If when={model().downloaded}>{() => <Text class="text-[11px]" style={{ color: colors().ok }}>已安装</Text>}</If>
+          </View>
+        </OptionCard>
+        <If when={!model().downloaded && app.failedDownload()?.id === model().id}>
+          {() => <Text class="text-[12px]" style={{ color: colors().rec }}>下载失败 · {app.failedDownload()?.message}</Text>}
+        </If>
+      </View>
+      <If when={!model().downloaded && app.modelDownloadAvailable && !downloading()}>
+        {() => (
+          <SettingsAction icon="download" testID={`download-${model().id}`}
+            label={app.failedDownload()?.id === model().id ? "重试" : "下载"}
+            disabled={!!app.modelDownload()} run={() => void app.downloadLocalModel(model())} />
+        )}
+      </If>
+      <If when={downloading()}>
+        {() => (
+          <View testID={`progress-${model().id}`} class="gap-1.5" style={{ width: 100 }}>
+            <Text class="text-[11.5px] text-foreground">
+              {!app.modelDownload()?.total ? "正在连接…" : percent() === 100 ? "正在校验…" : `下载中 ${percent()}%`}
+            </Text>
+            <View class="h-1 rounded-full" style={{ backgroundColor: colors().borderStrong }}>
+              <View class="h-1 rounded-full" style={{ width: percent(), backgroundColor: colors().pending }} />
+            </View>
+          </View>
+        )}
+      </If>
+    </View>
+  );
+}
+
 function AsrPane() {
+  effect(() => {
+    if (app.asrMode() === "local") scanModels();
+  });
   const showKey = signal(false);
   const providerOptions = () => {
     const optional = app.optionalCloudProvider();
@@ -357,19 +413,28 @@ function AsrPane() {
       });
   });
 
-  const engineName = () => {
-    const sessionId = app.recSessionId();
-    if (sessionId) {
-      if (!engineStatusAvailable) return "引擎状态不可用";
-      const engine = runningEngine();
-      return engine?.sessionId === sessionId ? engine.name : "正在读取引擎…";
-    }
+  const selectedModel = () => app.localModels().find((item) => item.id === app.localModel());
+  const nextEngine = () => {
     if (app.asrMode() === "cloud") {
       return app.cloudProviderSupported() ? app.cloudProvider() : `${app.cloudProvider()}（不可用）`;
     }
-    const model = app.localModels().find((item) => item.id === app.localModel());
+    const model = selectedModel();
     if (!model) return "正在检测本地模型…";
-    return model.downloaded ? model.name : "VAD 回退（仅检测语音）";
+    return model.downloaded ? model.name : `${model.name}（未安装）`;
+  };
+  const engineName = () => {
+    const sessionId = app.recSessionId();
+    if (!sessionId) return nextEngine();
+    if (!engineStatusAvailable) return "引擎状态不可用";
+    const engine = runningEngine();
+    return engine?.sessionId === sessionId ? engine.name : "正在读取引擎…";
+  };
+  const engineHint = () => {
+    if (app.recSessionId()) return `下次录音 · ${nextEngine()}`;
+    if (app.asrMode() === "local" && selectedModel()?.downloaded === false) {
+      return "安装前仅检测语音，不生成文字";
+    }
+    return "下次录音使用";
   };
 
   return (
@@ -377,7 +442,7 @@ function AsrPane() {
       <PaneHeader title="语音转写设置" description="选择本地离线模型或云端流式 WebSocket 转写服务。" />
 
       <View>
-        <SettingsRow label="当前转写引擎" desc={app.recSessionId() ? "本次录音" : "下次录音使用"}>
+        <SettingsRow label="当前转写引擎" desc={engineHint()}>
           <Text testID="current-asr-engine" class="text-[13px] font-semibold text-foreground">{engineName()}</Text>
         </SettingsRow>
         <ChoiceSetting label="转写引擎模式" desc="本地离线零外传，或连接云端实时 WebSocket" field="asrMode" options={[["local", "本地离线", "asr-local"], ["cloud", "云端流式", "asr-cloud"]]} />
@@ -392,19 +457,10 @@ function AsrPane() {
         {() => (
           <View class="gap-2.5">
             <Text class="text-[12.5px] font-medium" style={{ color: colors().fgSecondary }}>本地离线模型</Text>
-            <Each of={app.localModels()}>
-              {(m) => (
-                <OptionCard
-                  label={m().name} desc={m().description} selected={app.localModel() === m().id}
-                  onPress={() => void app.persistConfig({ localModel: m().id === "paraformer" ? "paraformer" : "sensevoice" })}
-                >
-                  <View class="items-end gap-[3px]">
-                    <Text class="font-mono text-[11px] text-muted-foreground">{m().sizeLabel}</Text>
-                    <Text class="text-[11px]" style={{ color: m().downloaded ? colors().ok : colors().mutedDim }}>{m().downloaded ? "已安装" : "使用 VAD 回退引擎"}</Text>
-                  </View>
-                </OptionCard>
-              )}
-            </Each>
+            <If when={!app.modelDownloadAvailable && app.localModels().some((model) => !model.downloaded)}>
+              {() => <Text class="text-[12px]" style={{ color: colors().bookmark }}>当前应用版本不支持下载，请重新构建并启动新版 Echo。</Text>}
+            </If>
+            <Each of={app.localModels()}>{(m) => <ModelCard model={m} />}</Each>
           </View>
         )}
       </If>

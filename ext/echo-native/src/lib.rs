@@ -644,6 +644,28 @@ impl EchoNative {
         .await
     }
 
+    /// Install a verified model for subsequent recording sessions.
+    pub async fn download_local_model(id: String) -> Result<(), String> {
+        with_runtime(move |rt| {
+            static DOWNLOAD: Mutex<()> = Mutex::new(());
+            let _guard = DOWNLOAD
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("已有模型正在下载"))?;
+            asr::local::download::download(&rt.data_dir, &id, |received, total| {
+                (rt.emitter)(NativeEvent {
+                    topic: "model_download_progress",
+                    json: serde_json::json!({ "id": id, "received": received, "total": total })
+                        .to_string(),
+                });
+            })?;
+            if id == "sensevoice" {
+                preload_sensevoice(&rt.data_dir, &rt.config.lock().unwrap());
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Subscribes a frontend listener callback to native runtime events.
     pub fn on(
         event: String,

@@ -691,6 +691,7 @@ dependencies = [
  "symphonia",
  "tempfile",
  "tungstenite",
+ "ureq",
  "url",
  "uuid",
 ]

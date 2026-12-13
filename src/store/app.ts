@@ -189,6 +189,28 @@ export const storageStats = signal<StorageStatsDto>({
   dataDir: "", audioBytes: 0, dbBytes: 0, modelBytes: 0, totalBytes: 0, sessionCount: 0, segmentCount: 0,
 });
 export const localModels = signal<LocalModelDto[]>([]);
+type ModelProgress = { id: string; received: number; total: number };
+export const modelDownload = signal<ModelProgress | null>(null);
+export const failedDownload = signal<{ id: string; message: string } | null>(null);
+export const modelDownloadAvailable = typeof EchoNative.downloadLocalModel === "function";
+
+export async function downloadLocalModel(model: LocalModelDto) {
+  if (model.downloaded || modelDownload() || !modelDownloadAvailable) return;
+  failedDownload.set(null);
+  modelDownload.set({ id: model.id, received: 0, total: 0 });
+  try {
+    await EchoNative.downloadLocalModel(model.id);
+    await refreshStorageAndModels();
+    const selected = asrMode() === "local" && localModel() === model.id;
+    showToast(model.name + " 已安装" + (recSessionId() && selected ? "，下次录音生效" : ""));
+  } catch (error) {
+    const message = (error as Error).message || String(error);
+    failedDownload.set({ id: model.id, message });
+  } finally {
+    modelDownload.set(null);
+  }
+}
+
 export const cloudTestStatus = signal<string | null>(null);
 
 // Live audio input test signals
@@ -301,17 +323,19 @@ export async function persistConfig(patch?: Partial<AppConfig>) {
   await pendingConfigSave;
 }
 
+const beginModelScan = latestRequest();
+
+export async function refreshLocalModels() {
+  const latest = beginModelScan();
+  const models = await EchoNative.listLocalModels();
+  if (latest()) localModels.set(models);
+}
+
 export async function refreshStorageAndModels() {
-  try {
-    const [stats, models] = await Promise.all([
-      EchoNative.getStorageStats(),
-      EchoNative.listLocalModels(),
-    ]);
-    storageStats.set(stats);
-    localModels.set(models);
-  } catch (e) {
-    console.warn("failed to refresh storage/models:", e);
-  }
+  await Promise.all([
+    EchoNative.getStorageStats().then((stats) => storageStats.set(stats)),
+    refreshLocalModels(),
+  ]).catch((e) => console.warn("failed to refresh storage/models:", e));
 }
 
 const beginSearch = latestRequest();
@@ -898,6 +922,9 @@ async function registerListeners() {
         showToast(ev.message);
       }
     }),
+    on<ModelProgress>("model_download_progress", (ev) => {
+      if (modelDownload()?.id === ev.id) modelDownload.set(ev);
+    }),
     on<TestMeter>("audio_test_level", (ev) => {
       if (!audioTestInfo()) return;
       audioTestMeter.set(ev.hasSignal || audioTestMeter().hasSignal
@@ -936,7 +963,7 @@ export async function initApp(): Promise<void> {
       }),
       registerListeners(),
       loadSessions(""),
-      EchoNative.listLocalModels().then((models) => localModels.set(models)),
+      refreshLocalModels(),
     ]);
     if (init.recoveredSessions.length > 0) {
       showToast(`已恢复 ${init.recoveredSessions.length} 个未封口录音会话`);
