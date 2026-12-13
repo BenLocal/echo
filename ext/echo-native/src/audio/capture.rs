@@ -1029,6 +1029,33 @@ mod tests {
     }
 
     #[test]
+    fn mixed_pipeline_bounds_backlog_and_drains_partial_frames() -> Result<()> {
+        let mut pipeline = MicPipeline {
+            mixer: Mixer::new(MixSettings {
+                auto_gain: true,
+                mic: 100,
+                system: 100,
+            }),
+            denoiser: Some(MicDenoiser::new()?),
+            echo_canceller: Some(EchoCanceller::new()),
+            mix_playback: true,
+        };
+        let frame = TARGET_SAMPLE_RATE as usize / 100;
+        let mut written = 0;
+        for i in 1..=100 {
+            let block = pipeline.process(vec![0.01; frame], vec![12000; frame]);
+            written += block.len();
+            assert!(written <= i * frame);
+            assert!(i * frame - written <= 62 * frame / 10);
+        }
+        written += pipeline.process(vec![0.0; 17], vec![0; 17]).len();
+        written += pipeline.flush().len();
+        assert_eq!(written, 100 * frame + 17);
+        assert!(pipeline.flush().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn denoiser_switch_boundaries() {
         assert_switches(&[(800, 4096), (800, 8192), (800, 16384)]);
         assert_switches(&[(1, 0), (1, 4096), (1, -8192)]);

@@ -41,29 +41,32 @@ fn mic_agc() -> AudioProcessing {
         .build()
 }
 
-// Hold one frame so a peak in the next frame can lower the gain
+// Keep AGC on 10 ms frames, but look ahead only 2 ms for peak limiting.
+const LOOKAHEAD: usize = TARGET_SAMPLE_RATE as usize / 500;
+
+// Hold one block so a peak in the next block can lower the gain
 // smoothly before it arrives. Both endpoints of each ramp are safe for
-// the entire buffered frame. Recover toward unity over roughly 150 ms.
+// the entire buffered block. Recover toward unity over roughly 150 ms.
 struct Limiter {
-    pending: [f32; FRAME],
+    pending: [f32; LOOKAHEAD],
     len: usize,
     gain: f32,
     ceiling: f32,
 }
 
 impl Limiter {
-    fn push(&mut self, next: [f32; FRAME], len: usize, out: &mut Vec<f32>) {
+    fn push(&mut self, next: &[f32], out: &mut Vec<f32>) {
         let peak = next.iter().fold(0.0_f32, |p, v| p.max(v.abs()));
         let ceiling = 0.94 / peak.max(0.94);
-        let end = (self.gain + (1.0 - self.gain) / 15.0)
+        let end = (self.gain + (1.0 - self.gain) / 75.0)
             .min(self.ceiling)
             .min(ceiling);
         for (i, s) in self.pending[..self.len].iter().enumerate() {
             let t = (i + 1) as f32 / self.len as f32;
             out.push(s * (self.gain + (end - self.gain) * t));
         }
-        self.pending = next;
-        self.len = len;
+        self.pending[..next.len()].copy_from_slice(next);
+        self.len = next.len();
         self.gain = end;
         self.ceiling = ceiling;
     }
@@ -109,7 +112,7 @@ impl Mixer {
         Self {
             agc: settings.auto_gain.then(mic_agc),
             limiter: Limiter {
-                pending: [0.0; FRAME],
+                pending: [0.0; LOOKAHEAD],
                 len: 0,
                 gain: 1.0,
                 ceiling: 1.0,
@@ -157,7 +160,7 @@ impl Mixer {
             self.system[self.used..].fill(0.0);
             self.emit(&mut out);
         }
-        self.limiter.push([0.0; FRAME], 0, &mut out);
+        self.limiter.push(&[], &mut out);
         out
     }
 
@@ -186,7 +189,9 @@ impl Mixer {
         }
         self.gains = self.target;
         self.automatic = automatic;
-        self.limiter.push(voice, self.used, out);
+        for block in voice[..self.used].chunks(LOOKAHEAD) {
+            self.limiter.push(block, out);
+        }
         self.used = 0;
     }
 }
@@ -210,15 +215,15 @@ mod tests {
         let mut mixer = Mixer::new(MixSettings { system: 0, ..UNITY });
         let mic = [0.125; FRAME];
         let system = [8192; FRAME];
-        assert!(mixer.process(&mic, system).is_empty());
+        assert_eq!(mixer.process(&mic, system), mic[..FRAME - LOOKAHEAD]);
         assert_eq!(mixer.process(&mic, system), mic);
         mixer.configure(MixSettings {
             mic: 0,
             system: 50,
             ..UNITY
         });
-        mixer.process(&mic, system);
         assert_eq!(mixer.process(&mic, system), mic);
+        mixer.process(&mic, system);
         mixer.configure(MixSettings {
             mic: 200,
             system: 0,
@@ -228,8 +233,23 @@ mod tests {
         mixer.process(&mic, system);
         assert_eq!(mixer.process(&mic, system), [0.25; FRAME]);
         assert!(mixer.process(&mic[..47], []).is_empty());
-        assert_eq!(mixer.flush(), vec![0.25; FRAME + 47]);
+        assert_eq!(mixer.flush(), vec![0.25; LOOKAHEAD + 47]);
         assert!(mixer.flush().is_empty());
+    }
+
+    #[test]
+    fn sudden_peak_is_anticipated_even_in_a_partial_tail() {
+        for peak in FRAME..=2 * FRAME {
+            let mut mixer = Mixer::new(UNITY);
+            let mut input = vec![0.5; peak];
+            input.push(2.0);
+            let mut out = mixer.process(&input, []);
+            out.extend(mixer.flush());
+            assert_eq!(out.len(), input.len());
+            assert!(out[peak - 1] < 0.5);
+            assert!((out[peak] - 0.94).abs() < 1e-6);
+            assert!(mixer.flush().is_empty());
+        }
     }
 
     #[test]
@@ -258,7 +278,7 @@ mod tests {
         };
         assert_eq!(
             Mixer::new(settings).process(&[0.0; FRAME * 2], []),
-            [0.0; FRAME]
+            [0.0; FRAME * 2 - LOOKAHEAD]
         );
         let input: Vec<f32> = (0..16057).map(|i| 0.02 * (i as f32 * 0.13).sin()).collect();
         let process = |block| {
