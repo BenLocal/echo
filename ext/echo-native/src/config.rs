@@ -61,12 +61,13 @@ pub fn resolve_data_dir() -> Result<PathBuf> {
 
 /// Creates `<app_data_dir>`, `<app_data_dir>/audio`, and `<app_data_dir>/models`.
 pub fn ensure_layout(data_dir: &Path) -> Result<()> {
-    fs::create_dir_all(data_dir)
-        .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
-    fs::create_dir_all(data_dir.join("audio"))
-        .with_context(|| format!("failed to create audio dir under {}", data_dir.display()))?;
-    fs::create_dir_all(data_dir.join("models"))
-        .with_context(|| format!("failed to create models dir under {}", data_dir.display()))?;
+    for dir in [
+        data_dir.to_path_buf(),
+        data_dir.join("audio"),
+        data_dir.join("models"),
+    ] {
+        fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    }
     Ok(())
 }
 
@@ -119,8 +120,8 @@ pub fn save_config(data_dir: &Path, config: &AppConfig) -> Result<()> {
         ENCRYPTED_ASR_FIELD.to_owned(),
         serde_json::to_value(encrypted)?,
     );
-    let mut pending = tempfile::NamedTempFile::new_in(data_dir)
-        .context("failed to create a private configuration file")?;
+    let mut pending =
+        tempfile::NamedTempFile::new_in(data_dir).context("failed to create configuration file")?;
     serde_json::to_writer_pretty(&mut pending, &document)
         .context("failed to write configuration")?;
     pending

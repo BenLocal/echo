@@ -373,14 +373,6 @@ impl RecordingController {
         Ok(())
     }
 
-    pub fn pause(&self, db: &Database, emitter: &EventEmitter) -> Result<()> {
-        self.set_paused(true, db, emitter)
-    }
-
-    pub fn resume(&self, db: &Database, emitter: &EventEmitter) -> Result<()> {
-        self.set_paused(false, db, emitter)
-    }
-
     /// Release the device before allowing another session to start. The
     /// caller still waits for the last transcript before reporting completion.
     pub fn stop(self, db: &Database, emitter: &EventEmitter) -> Result<SessionSummary> {
@@ -566,7 +558,7 @@ pub fn rms_to_db(rms: f64) -> f64 {
 }
 
 /// Ephemeral microphone test session streaming live input RMS/dB without writing files or DB rows.
-pub struct AudioTestController(Inputs);
+pub struct AudioTestController(#[allow(dead_code)] Inputs);
 
 impl AudioTestController {
     /// Opens the chosen input device via CPAL and emits level events at ~20Hz.
@@ -668,10 +660,6 @@ impl AudioTestController {
             status,
         ))
     }
-
-    pub fn stop(self) {
-        drop(self.0);
-    }
 }
 
 fn open_cpal_streams(
@@ -702,25 +690,33 @@ fn open_cpal_streams(
             .map_err(|_| anyhow::anyhow!("录音处理线程已结束"))?;
     }
 
-    let mic_stream = build_input_stream(device, paused, stopped, move |samples, paused| {
-        let system = match playback
-            .as_mut()
-            .map(|input| input.read((!paused).then_some(samples.len())))
-        {
-            Some(Ok(samples)) => samples,
-            Some(Err(err)) => {
-                log::warn!("System audio capture stopped: {err:#}");
-                warn("系统播放采集已中断，录音继续使用麦克风".to_owned());
-                playback = None;
-                let _ = cmd_tx.send(WorkerCmd::DisableEchoCancellation);
-                Vec::new()
+    let mic_stream = build_configured_input_stream(
+        device,
+        device
+            .default_input_config()
+            .context("无法读取音频输入设备默认配置")?,
+        paused,
+        stopped,
+        move |samples, paused| {
+            let system = match playback
+                .as_mut()
+                .map(|input| input.read((!paused).then_some(samples.len())))
+            {
+                Some(Ok(samples)) => samples,
+                Some(Err(err)) => {
+                    log::warn!("System audio capture stopped: {err:#}");
+                    warn("系统播放采集已中断，录音继续使用麦克风".to_owned());
+                    playback = None;
+                    let _ = cmd_tx.send(WorkerCmd::DisableEchoCancellation);
+                    Vec::new()
+                }
+                None => Vec::new(),
+            };
+            if !paused {
+                let _ = cmd_tx.send(WorkerCmd::Mic { samples, system });
             }
-            None => Vec::new(),
-        };
-        if !paused {
-            let _ = cmd_tx.send(WorkerCmd::Mic { samples, system });
-        }
-    })?;
+        },
+    )?;
     mic_stream.play()?;
     streams.push(mic_stream);
     Ok(streams)
@@ -788,18 +784,6 @@ fn open_loopback_stream(
     stream.play()?;
     streams.push(stream);
     Ok(PlaybackReference::Buffered(consumer))
-}
-
-fn build_input_stream(
-    device: &cpal::Device,
-    paused: Arc<AtomicBool>,
-    stopped: Arc<AtomicBool>,
-    on_pcm: impl FnMut(Vec<f32>, bool) + Send + 'static,
-) -> Result<cpal::Stream> {
-    let supported = device
-        .default_input_config()
-        .context("无法读取音频输入设备默认配置")?;
-    build_configured_input_stream(device, supported, paused, stopped, on_pcm)
 }
 
 fn build_configured_input_stream(

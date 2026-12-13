@@ -24,21 +24,46 @@ export type ExportFormat = "md" | "srt" | "txt";
 
 export const builtinCloudProviders = ["FunASR WS", "Deepgram WS"] as const;
 
+const DEFAULT_CONFIG = {
+  theme: "dark",
+  hudSize: "md",
+  hudSolid: false,
+  hudTranslucentOpacity: null as number | null,
+  finalCaptionColor: null as string | null,
+  pendingCaptionColor: null as string | null,
+  keepInBackground: true,
+  autoLaunch: false,
+  inputSource: "mic",
+  micDevice: "default",
+  micNoiseSuppression: false,
+  autoGain: true,
+  micVolume: 100,
+  systemVolume: 100,
+  echoCancellation: null as boolean | null,
+  audioCodec: "FLAC 16kHz",
+  asrMode: "local",
+  localModel: "sensevoice",
+  vadSilenceMs: 800,
+  cloudProvider: builtinCloudProviders[0] as string,
+  cloudEndpoint: "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
+  cloudApiKey: "",
+  iflytekEndpoint: "",
+  iflytekApiKey: "",
+  iflytekApiSecret: "",
+} as const satisfies AppConfig;
+
 function normalizeConfig(cfg: Partial<AppConfig>) {
   return {
+    ...DEFAULT_CONFIG,
+    ...cfg,
     theme: cfg.theme === "light" ? "light" : "dark",
     hudSize: cfg.hudSize === "sm" || cfg.hudSize === "lg" ? cfg.hudSize : "md",
     hudSolid: Boolean(cfg.hudSolid),
-    hudTranslucentOpacity: cfg.hudTranslucentOpacity == null
-      ? null : Math.min(opacityPercent(cfg.hudTranslucentOpacity), 99),
+    hudTranslucentOpacity: cfg.hudTranslucentOpacity == null ? null : Math.min(opacityPercent(cfg.hudTranslucentOpacity), 99),
     finalCaptionColor: cfg.finalCaptionColor ?? null,
     pendingCaptionColor: cfg.pendingCaptionColor ?? null,
-    keepInBackground: cfg.keepInBackground ?? true,
-    autoLaunch: cfg.autoLaunch ?? false,
     inputSource: cfg.inputSource === "mixed" ? "mixed" : "mic",
     micDevice: cfg.micDevice || "default",
-    micNoiseSuppression: cfg.micNoiseSuppression ?? false,
-    autoGain: cfg.autoGain ?? true,
     micVolume: clamp(Math.round(cfg.micVolume ?? 100), 200),
     systemVolume: clamp(Math.round(cfg.systemVolume ?? 100), 200),
     echoCancellation: cfg.echoCancellation ?? null,
@@ -47,7 +72,7 @@ function normalizeConfig(cfg: Partial<AppConfig>) {
     localModel: cfg.localModel === "paraformer" ? "paraformer" : "sensevoice",
     vadSilenceMs: cfg.vadSilenceMs || 800,
     cloudProvider: cfg.cloudProvider || builtinCloudProviders[0],
-    cloudEndpoint: cfg.cloudEndpoint ?? "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
+    cloudEndpoint: cfg.cloudEndpoint ?? DEFAULT_CONFIG.cloudEndpoint,
     cloudApiKey: cfg.cloudApiKey ?? "",
     iflytekEndpoint: cfg.iflytekEndpoint ?? "",
     iflytekApiKey: cfg.iflytekApiKey ?? "",
@@ -118,22 +143,18 @@ export const settingsOpen = signal<boolean>(false);
 export const settingsTab = signal<SettingsTab>("general");
 export const exportOpen = signal<boolean>(false);
 export const exportFormat = signal<ExportFormat>("md");
-export const exportPreview = signal<ExportPreviewDto>({
-  content: "",
-  segmentCount: 0,
-  charCount: 0,
-});
+export const exportPreview = signal<ExportPreviewDto>({ content: "", segmentCount: 0, charCount: 0 });
 export const toastMessage = signal<string | null>(null);
 
 // Sessions & transcript signals
 export const sessions = signal<SessionSummary[]>([]);
 export const activeSessionId = signal<string | null>(null);
 export const segments = signal<SegmentDto[]>([]);
-export const searchQuery = signal<string>("");
+export const searchQuery = signal("");
 // Keep the last completed search visible while a newer input is pending.
 export const matchedQuery = signal("");
 export const snippets = signal(new Map<string, string>());
-export const onlyBookmarked = signal<boolean>(false);
+export const onlyBookmarked = signal(false);
 export const waveformBars = signal<number[]>(new Array(136).fill(0.14));
 
 // Recording signals
@@ -147,31 +168,25 @@ const drains = new Set<Promise<void>>();
 let audioSaved: ((session: SessionSummary) => void) | null = null;
 const recElapsedSeconds = signal(0);
 export const recElapsedText = computed(() => formatTime(recElapsedSeconds() * 1000, false));
-export const audioLevel = signal<number>(0);
-export const interimText = signal<string>("");
+export const audioLevel = signal(0);
+export const interimText = signal("");
 let interimUtteranceId = "";
-export const interimStartMs = signal<number>(0);
+export const interimStartMs = signal(0);
 
 // Playback signals
-export const isPlaying = signal<boolean>(false);
+export const isPlaying = signal(false);
 export const scrubRatio = signal<number | null>(null);
 export const isScrubbing = computed(() => scrubRatio() !== null);
-export const currentMs = signal<number>(0);
-export const playbackRate = signal<number>(1.0);
-export const playbackVolume = signal<number>(1.0);
+export const currentMs = signal(0);
+export const playbackRate = signal(1.0);
+export const playbackVolume = signal(1.0);
 export const playbackMuted = computed(() => playbackVolume() <= 0.001);
 
 // System & storage metadata signals
 export const devices = signal<AudioDeviceDto[]>([]);
-export const systemAudioStatus = signal<string>("就绪");
+export const systemAudioStatus = signal("就绪");
 export const storageStats = signal<StorageStatsDto>({
-  dataDir: "",
-  audioBytes: 0,
-  dbBytes: 0,
-  modelBytes: 0,
-  totalBytes: 0,
-  sessionCount: 0,
-  segmentCount: 0,
+  dataDir: "", audioBytes: 0, dbBytes: 0, modelBytes: 0, totalBytes: 0, sessionCount: 0, segmentCount: 0,
 });
 export const localModels = signal<LocalModelDto[]>([]);
 export const cloudTestStatus = signal<string | null>(null);
@@ -222,31 +237,30 @@ let toastTimer: ReturnType<typeof setTimeout> | undefined;
 export function showToast(msg: string) {
   toastMessage.set(msg);
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    toastMessage.set(null);
-  }, 2200);
+  toastTimer = setTimeout(() => toastMessage.set(null), 2200);
+}
+
+async function tryToast(label: string, run: () => Promise<void>) {
+  try {
+    await run();
+  } catch (err) {
+    showToast(`${label}: ${(err as Error).message}`);
+  }
 }
 
 export function formatTime(ms: number, includeHours = true): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
   const h = Math.floor(totalSec / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
-  const s = totalSec % 60;
-  const mm = String(m).padStart(2, "0");
-  const ss = String(s).padStart(2, "0");
-  if (!includeHours && h === 0) return `${mm}:${ss}`;
-  return `${String(h).padStart(2, "0")}:${mm}:${ss}`;
+  const mm = String(Math.floor((totalSec % 3600) / 60)).padStart(2, "0");
+  const ss = String(totalSec % 60).padStart(2, "0");
+  return !includeHours && h === 0 ? `${mm}:${ss}` : `${String(h).padStart(2, "0")}:${mm}:${ss}`;
 }
 
 export function formatBytes(bytes: number): string {
   if (bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB"];
-  let idx = 0;
-  let val = bytes;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx++;
-  }
+  let idx = 0, val = bytes;
+  while (val >= 1024 && idx < 3) { val /= 1024; idx++; }
   return idx === 0 ? `${val} B` : `${val.toFixed(1)} ${units[idx]}`;
 }
 
@@ -601,14 +615,12 @@ export async function renameActiveSession(newTitle: string) {
   }
 }
 
-export async function deleteSessionById(sessionId: string) {
-  try {
+export function deleteSessionById(sessionId: string) {
+  return tryToast("删除会话失败", async () => {
     if (!await EchoNative.deleteSession(sessionId)) return;
     await Promise.all([loadSessions(), refreshStorageAndModels()]);
     showToast("已删除会话");
-  } catch (err) {
-    showToast(`删除会话失败: ${(err as Error).message}`);
-  }
+  });
 }
 
 export async function seekAndPlay(ms: number) {
@@ -734,58 +746,46 @@ export async function openExportModal(format?: ExportFormat) {
   await refreshExportPreview();
 }
 
-export async function refreshExportPreview() {
+export function refreshExportPreview() {
   const sess = activeSession();
-  if (!sess) return;
-  try {
+  if (!sess) return Promise.resolve();
+  return tryToast("生成导出预览失败", async () => {
     const latest = beginPreview();
     const preview = await EchoNative.previewExport(sess.id, exportFormat());
     if (latest() && activeSessionId() === sess.id) exportPreview.set(preview);
-  } catch (err) {
-    showToast(`生成导出预览失败: ${(err as Error).message}`);
-  }
+  });
 }
 
-export async function copyExportContent() {
+export function copyExportContent() {
   const text = exportPreview().content;
-  if (!text) return;
-  try {
+  if (!text) return Promise.resolve();
+  return tryToast("复制失败", async () => {
     await Clipboard.writeText(text);
     showToast("已复制");
-  } catch (err) {
-    showToast(`复制失败: ${(err as Error).message}`);
-  }
+  });
 }
 
-export async function saveExportWithDialog() {
+export function saveExportWithDialog() {
   const sess = activeSession();
-  if (!sess) return;
-  try {
+  if (!sess) return Promise.resolve();
+  return tryToast("导出失败", async () => {
     const savedPath = await EchoNative.exportSessionDialog(sess.id, exportFormat());
     if (savedPath) {
       showToast(`已导出 .${exportFormat()}`);
       exportOpen.set(false);
     }
-  } catch (err) {
-    showToast(`导出失败: ${(err as Error).message}`);
-  }
+  });
 }
 
-export async function rebuildFts() {
-  try {
+export function rebuildFts() {
+  return tryToast("重建索引失败", async () => {
     await EchoNative.rebuildFtsIndex();
     showToast("已重建 FTS5 trigram 全文索引");
-  } catch (err) {
-    showToast(`重建索引失败: ${(err as Error).message}`);
-  }
+  });
 }
 
-export async function openDataFolder() {
-  try {
-    await EchoNative.openDataDir();
-  } catch (err) {
-    showToast(`打开目录失败: ${(err as Error).message}`);
-  }
+export function openDataFolder() {
+  return tryToast("打开目录失败", () => EchoNative.openDataDir());
 }
 
 const enqueueTest = commandQueue();
@@ -918,22 +918,24 @@ export async function initApp(): Promise<void> {
   initialized = true;
 
   try {
-    const init = await EchoNative.init();
-    config.set(normalizeConfig(init.config));
-    setColorScheme(theme());
-    devices.set(init.devices);
-    systemAudioStatus.set(init.systemAudioStatus);
-    optionalCloudProvider.set(init.optionalCloudProvider ?? null);
-    storageStats.set(init.storage);
-    if (isDesktopAvailable) {
-      void enqueueLogin(async () => {
-        const actual = await Application.launchAtLogin();
-        if (actual !== autoLaunch()) config.update((cfg) => ({ ...cfg, autoLaunch: actual }));
-      }).catch(() => {});
-    }
-
-    await Promise.all([
-      registerListeners(), loadSessions(""),
+    const [init] = await Promise.all([
+      EchoNative.init().then((res) => {
+        config.set(normalizeConfig(res.config));
+        setColorScheme(theme());
+        devices.set(res.devices);
+        systemAudioStatus.set(res.systemAudioStatus);
+        optionalCloudProvider.set(res.optionalCloudProvider ?? null);
+        storageStats.set(res.storage);
+        if (isDesktopAvailable) {
+          void enqueueLogin(async () => {
+            const actual = await Application.launchAtLogin();
+            if (actual !== autoLaunch()) config.update((cfg) => ({ ...cfg, autoLaunch: actual }));
+          }).catch(() => {});
+        }
+        return res;
+      }),
+      registerListeners(),
+      loadSessions(""),
       EchoNative.listLocalModels().then((models) => localModels.set(models)),
     ]);
     if (init.recoveredSessions.length > 0) {

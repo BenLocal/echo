@@ -53,63 +53,55 @@ pub fn format_export(
     segments: &[SegmentDto],
     format: &str,
 ) -> Result<ExportPreviewDto> {
-    let norm = format.trim().to_ascii_lowercase();
-    let mut content = String::new();
-    let kind = match norm.as_str() {
-        "md" | "markdown" => {
-            let source = match session.source_type.as_str() {
-                "mixed" => "系统音频 + 麦克风",
-                "system" => "系统音频",
-                _ => "麦克风",
-            };
-            writeln!(
-                content,
-                "# {}\n\n- 时间：{}\n- 音源：{source}\n- 格式：{} / {}",
-                session.title,
-                format_started_label(session.started_at),
-                session.codec,
-                session.asr_provider
-            )?;
-            "md"
-        }
+    let kind = match format.trim().to_ascii_lowercase().as_str() {
+        "md" | "markdown" => "md",
         "txt" | "text" => "txt",
         "srt" => "srt",
         other => bail!("unsupported export format: {other}"),
     };
+    let mut content = String::new();
+    if kind == "md" {
+        let source = match session.source_type.as_str() {
+            "mixed" => "系统音频 + 麦克风",
+            "system" => "系统音频",
+            _ => "麦克风",
+        };
+        writeln!(
+            content,
+            "# {}\n\n- 时间：{}\n- 音源：{source}\n- 格式：{} / {}",
+            session.title,
+            format_started_label(session.started_at),
+            session.codec,
+            session.asr_provider
+        )?;
+    }
     for (i, seg) in segments.iter().enumerate() {
         if i > 0 || kind == "md" {
             content.push('\n');
         }
         match kind {
-            "md" => {
-                let mark = if seg.is_bookmarked { " [书签]" } else { "" };
-                write!(
-                    content,
-                    "- **[{}]**{mark} {}",
-                    format_hms(seg.start_ms),
-                    seg.text
-                )?;
-            }
-            "srt" => {
-                let end = seg.end_ms.max(seg.start_ms.saturating_add(500));
-                writeln!(
-                    content,
-                    "{}\n{} --> {}\n{}",
-                    i + 1,
-                    format_srt_time(seg.start_ms),
-                    format_srt_time(end),
-                    seg.text
-                )?;
-            }
+            "md" => write!(
+                content,
+                "- **[{}]**{} {}",
+                format_hms(seg.start_ms),
+                if seg.is_bookmarked { " [书签]" } else { "" },
+                seg.text
+            )?,
+            "srt" => writeln!(
+                content,
+                "{}\n{} --> {}\n{}",
+                i + 1,
+                format_srt_time(seg.start_ms),
+                format_srt_time(seg.end_ms.max(seg.start_ms.saturating_add(500))),
+                seg.text
+            )?,
             _ => write!(content, "[{}] {}", format_hms(seg.start_ms), seg.text)?,
         }
     }
-    let char_count = content.chars().count() as u32;
-    let segment_count = segments.len() as u32;
     Ok(ExportPreviewDto {
+        char_count: content.chars().count() as u32,
+        segment_count: segments.len() as u32,
         content,
-        segment_count,
-        char_count,
     })
 }
 
