@@ -14,12 +14,13 @@ use crate::asr::cloud::CloudWsAsrEngine;
 use crate::asr::local::create_local_asr_engine;
 use crate::asr::worker::AsyncAsrWorker;
 use crate::asr::{AsrEngine, AsrOutput, AsrSink};
-use crate::audio::denoise::{DenoiseSession, MicDenoiser, mix_system_audio};
+use crate::audio::denoise::{DenoiseSession, MicDenoiser};
 use crate::audio::devices::device_name;
 use crate::audio::echo_cancel::EchoCanceller;
 use crate::audio::macos_perm::{
     MicPermission, diagnose_silent_input, ensure_mic_permission, inspect_input_hardware,
 };
+use crate::audio::mixer::{MixSettings, Mixer};
 use crate::audio::playback_reference::PlaybackReference;
 use crate::audio::resampler::{MonoResampler, TARGET_SAMPLE_RATE, f32_to_i16, rms_level};
 use crate::audio::writer::SessionAudioWriter;
@@ -35,6 +36,7 @@ pub type EventEmitter = Arc<dyn Fn(NativeEvent) + Send + Sync>;
 enum WorkerCmd {
     Mic { samples: Vec<f32>, system: Vec<i16> },
     SetMicDenoiser(Option<MicDenoiser>),
+    SetMix(MixSettings),
     EnableEchoCancellation,
     DisableEchoCancellation,
     Stop,
@@ -58,6 +60,7 @@ impl CaptureOptions {
 }
 
 struct MicPipeline {
+    mixer: Mixer,
     denoiser: Option<MicDenoiser>,
     echo_canceller: Option<EchoCanceller>,
     mix_playback: bool,
@@ -71,28 +74,26 @@ impl MicPipeline {
         self.denoise_and_mix(mic, render)
     }
 
-    fn denoise_and_mix(&mut self, mut mic: Vec<f32>, mut render: Vec<i16>) -> Vec<f32> {
+    fn denoise_and_mix(&mut self, mic: Vec<f32>, mut render: Vec<i16>) -> Vec<f32> {
         if !self.mix_playback {
             render.clear();
         }
         if mic.is_empty() {
             return mic;
         }
-        if let Some(denoiser) = &mut self.denoiser {
-            denoiser.process(&mic, render)
-        } else {
-            mix_system_audio(&mut mic, render);
-            mic
-        }
+        let (mic, render) = match self.denoiser.as_mut() {
+            Some(denoiser) => denoiser.process(&mic, render),
+            None => (mic, render),
+        };
+        self.mixer.process(&mic, render)
     }
 
     fn set_denoiser(&mut self, next: Option<MicDenoiser>) -> Vec<f32> {
-        let tail = self
-            .denoiser
-            .as_mut()
-            .map_or_else(Vec::new, MicDenoiser::flush);
-        self.denoiser = next;
-        tail
+        let Some(mut previous) = std::mem::replace(&mut self.denoiser, next) else {
+            return Vec::new();
+        };
+        let (mic, render) = previous.flush();
+        self.mixer.process(&mic, render)
     }
 
     fn flush_echo(&mut self) -> Vec<f32> {
@@ -105,6 +106,7 @@ impl MicPipeline {
     fn flush(&mut self) -> Vec<f32> {
         let mut tail = self.flush_echo();
         tail.extend(self.set_denoiser(None));
+        tail.extend(self.mixer.flush());
         tail
     }
 }
@@ -158,6 +160,12 @@ pub(crate) fn emit(emitter: &EventEmitter, topic: &'static str, event: impl serd
 }
 
 impl RecordingController {
+    pub(crate) fn set_mix(&self, mix: MixSettings) -> Result<()> {
+        self.cmd_tx
+            .send(WorkerCmd::SetMix(mix))
+            .map_err(|_| anyhow::anyhow!("录音处理线程已结束"))
+    }
+
     pub(crate) fn set_mic_denoiser(&self, denoiser: Option<MicDenoiser>) -> Result<()> {
         self.cmd_tx
             .send(WorkerCmd::SetMicDenoiser(denoiser))
@@ -293,6 +301,11 @@ impl RecordingController {
             writer,
             asr,
             MicPipeline {
+                mixer: Mixer::new(MixSettings {
+                    auto_gain: req.auto_gain.unwrap_or(true),
+                    mic: req.mic_volume.unwrap_or(100),
+                    system: req.system_volume.unwrap_or(100),
+                }),
                 denoiser,
                 echo_canceller: None,
                 mix_playback: capture.mix_playback,
@@ -441,8 +454,19 @@ fn spawn_processing_worker(
                 let cloud = matches!(cmd, WorkerCmd::SaveBeforeCloudDrain);
                 let stop = cloud || matches!(cmd, WorkerCmd::Stop);
                 let pcm_16k = match cmd {
-                    WorkerCmd::Mic { samples, system } => pipeline.process(samples, system),
+                    WorkerCmd::Mic { samples, system } => {
+                        // Muting a track in the mixer is not a device failure.
+                        if !seen_nonzero_audio {
+                            seen_nonzero_audio = samples.iter().any(|s| s.abs() > 1e-6)
+                                || (pipeline.mix_playback && system.iter().any(|&s| s != 0));
+                        }
+                        pipeline.process(samples, system)
+                    }
                     WorkerCmd::SetMicDenoiser(next) => pipeline.set_denoiser(next),
+                    WorkerCmd::SetMix(mix) => {
+                        pipeline.mixer.configure(mix);
+                        continue;
+                    }
                     WorkerCmd::EnableEchoCancellation => {
                         pipeline
                             .echo_canceller
@@ -454,9 +478,6 @@ fn spawn_processing_worker(
                 };
 
                 if !pcm_16k.is_empty() {
-                    if !seen_nonzero_audio && pcm_16k.iter().any(|&s| s.abs() > 1e-6) {
-                        seen_nonzero_audio = true;
-                    }
                     i16_buf.clear();
                     f32_to_i16(&pcm_16k, &mut i16_buf);
                     writer.write_i16(&i16_buf)?;
@@ -982,21 +1003,27 @@ mod tests {
                 override_value.unwrap_or(source == "mixed")
             );
             let mut pipeline = MicPipeline {
+                mixer: Mixer::new(MixSettings { auto_gain: false, mic: 100, system: 100 }),
                 denoiser: None,
                 echo_canceller: None,
                 mix_playback: options.mix_playback,
             };
             let samples = mic.iter().map(|&v| f32::from(v) / 32768.0).collect();
-            let output = pipeline.process(samples, system.clone());
+            let mut output = pipeline.process(samples, system.clone());
+            output.extend(pipeline.flush());
             prop_assert_eq!(output.len(), mic.len());
-            for (i, &v) in mic.iter().enumerate() {
-                let sys = if source == "mixed" {
-                    system.get(i).copied().unwrap_or(0)
-                } else {
-                    0
-                };
-                let sum = (i32::from(v) + i32::from(sys)).clamp(-32768, 32768);
-                prop_assert_eq!(output[i], sum as f32 / 32768.0);
+            let sums: Vec<_> = mic.iter().enumerate().map(|(i, &v)| {
+                let sys = if source == "mixed" { system.get(i).copied().unwrap_or(0) } else { 0 };
+                (i32::from(v) + i32::from(sys)) as f32 / 32768.0
+            }).collect();
+            if sums.iter().all(|v| v.abs() <= 0.94) {
+                prop_assert_eq!(output, sums);
+            } else {
+                for (sample, sum) in output.into_iter().zip(sums) {
+                    prop_assert!(sample.abs() <= 0.940001);
+                    prop_assert!(sample.abs() <= sum.abs() + 1e-6);
+                    prop_assert!(sample * sum >= 0.0);
+                }
             }
         }
     }
@@ -1039,6 +1066,11 @@ mod tests {
                 SessionAudioWriter::for_codec(dir.path(), "record", codec).unwrap(),
                 Box::new(BrokenInput(0)),
                 MicPipeline {
+                    mixer: Mixer::new(MixSettings {
+                        auto_gain: false,
+                        mic: 100,
+                        system: 100,
+                    }),
                     denoiser: None,
                     echo_canceller: None,
                     mix_playback: false,
@@ -1081,6 +1113,11 @@ mod tests {
             SessionAudioWriter::create(data.path(), "switch-denoise").unwrap(),
             Box::new(asr),
             MicPipeline {
+                mixer: Mixer::new(MixSettings {
+                    auto_gain: false,
+                    mic: 100,
+                    system: 100,
+                }),
                 denoiser: None,
                 echo_canceller: None,
                 mix_playback: true,

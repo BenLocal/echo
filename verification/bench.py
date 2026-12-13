@@ -33,6 +33,22 @@ def baseline(rev, root):
         source.write_text(source.read_text().replace(
             'SessionAudioWriter::for_codec(dir.path(), "meeting", codec)',
             'SessionAudioWriter::create(dir.path(), "meeting")'))
+    if not (crate / "src/audio/mixer.rs").exists():
+        # These versions return an already mixed vector from GTCRN.
+        source = crate / "examples/measure.rs"
+        code = source.read_text()
+        start = code.index('#[path = "../src/audio/mixer.rs"]')
+        code = code[:start] + code[code.index("use echo_native::audio::writer", start):]
+        start = code.index("    let mut mixer = mixer::Mixer::new")
+        code = code[:start] + code[code.index("    let setup =", start):]
+        source.write_text(code
+            .replace("let (pcm, _) = filter.process", "let pcm = filter.process")
+            .replace("let (tail, _) = filter.flush", "let tail = filter.flush")
+            .replace("=> gtcrn.process(&pcm, render),", "=> (gtcrn.process(&pcm, render), vec![]),")
+            .replace("=> gtcrn.process(&tail, render),", "=> (gtcrn.process(&tail, render), vec![]),")
+            .replace("let (pcm, render) = filter.flush();", "let (pcm, render) = (filter.flush(), vec![]);")
+            .replace("mixer.process(&pcm, render)", "{ let mut v = pcm; denoise::mix_system_audio(&mut v, render); v }")
+            .replace("count += mixer.flush().len();", ""))
     if "struct DenoiseSession" not in (crate / "src/audio/denoise.rs").read_text():
         # Earlier controllers created a fresh filter on each enable.
         source = crate / "examples/measure.rs"

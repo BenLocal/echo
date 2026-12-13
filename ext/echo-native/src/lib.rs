@@ -70,6 +70,16 @@ async fn with_runtime<T: Send + 'static>(
         .map_err(|e| e.to_string())
 }
 
+impl From<&AppConfig> for audio::mixer::MixSettings {
+    fn from(config: &AppConfig) -> Self {
+        Self {
+            auto_gain: config.auto_gain,
+            mic: config.mic_volume,
+            system: config.system_volume,
+        }
+    }
+}
+
 impl EchoRuntime {
     fn open(data_dir: PathBuf) -> anyhow::Result<Self> {
         asr::init_cloud_plugins().map_err(anyhow::Error::msg)?;
@@ -264,6 +274,12 @@ impl EchoNative {
         with_runtime(move |rt| {
             let mut recording = rt.recording.lock().unwrap();
             let mut current = rt.config.lock().unwrap();
+            ensure!(
+                config.mic_volume <= 200 && config.system_volume <= 200,
+                "录音音量应在 0% 到 200% 之间"
+            );
+            let mix = audio::mixer::MixSettings::from(&config);
+            let mix_changed = mix != (&*current).into();
             let mut change = recording
                 .as_mut()
                 .filter(|_| current.mic_noise_suppression != config.mic_noise_suppression);
@@ -278,6 +294,9 @@ impl EchoNative {
             *current = config;
             if let Some(active) = change {
                 active.set_mic_denoiser(next)?;
+            }
+            if mix_changed && let Some(active) = recording.as_ref() {
+                active.set_mix(mix)?;
             }
             Ok(())
         })

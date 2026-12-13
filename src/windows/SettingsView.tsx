@@ -302,6 +302,26 @@ function GeneralPane() {
 
 const TEST_METER_BARS = Array.from({ length: 20 }, (_, i) => i);
 
+function RecordingVolume(props: RowLabel & { field: "micVolume" | "systemVolume" }) {
+  const value = app[props.field];
+  return (
+    <SettingsRow label={props.label} desc={props.desc}>
+      <View class="flex-row items-center gap-2">
+        <View class="w-36">
+          <NumberSlider
+            testID={props.field + "-slider"} label={props.label}
+            max={200} step={5} thumb={14} value={value()}
+            onChange={(percent) => void app.persistConfig({ [props.field]: percent })}
+          />
+        </View>
+        <Text class="tabular-nums w-11 text-right text-[12px] text-foreground">
+          {value() === 0 ? "静音" : value() + "%"}
+        </Text>
+      </View>
+    </SettingsRow>
+  );
+}
+
 function AudioPane() {
   const micList = (): AudioDeviceDto[] => {
     const list = app.devices().filter((d) => !d.isMonitor);
@@ -381,6 +401,14 @@ function AudioPane() {
         />
 
         <ChoiceSetting
+          label="自动增益" desc="提升轻声说话的音量，平衡系统声音。混音限幅始终开启"
+          field="autoGain"
+          options={[[false, "关闭", "auto-gain-off"], [true, "开启", "auto-gain-on"]]}
+        />
+        <RecordingVolume label="麦克风音量" desc="录音和转写实时生效，0% 静音" field="micVolume" />
+        <RecordingVolume label="系统音量" desc="仅影响混合录音，不改变电脑外放音量" field="systemVolume" />
+
+        <ChoiceSetting
           label="音频编码格式" desc="每场录音保存一个文件。此版本选择 OGG 时保存为 FLAC"
           field="audioCodec"
           options={[["FLAC 16kHz", "FLAC"], ["OGG Vorbis", "OGG"], ["WAV 16kHz", "WAV"]]}
@@ -408,7 +436,7 @@ function AudioPane() {
         <View class="flex-row items-center justify-between gap-2.5">
           <View class="flex-row items-center gap-2">
             <Text class="text-[13px] font-medium text-foreground">
-              输入音量测试
+              麦克风原始输入测试
             </Text>
             <View
               class="px-2 py-0.5 rounded-full border border-border bg-primary-foreground"

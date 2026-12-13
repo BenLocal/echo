@@ -29,6 +29,11 @@ pub struct AppConfig {
     pub mic_device: String,
     /// Enable GTCRN noise suppression on the microphone.
     pub mic_noise_suppression: bool,
+    /// Automatically level microphone speech and playback before manual trims.
+    pub auto_gain: bool,
+    /// Recording gain percentages. Zero mutes a track, 100 is unity.
+    pub mic_volume: u16,
+    pub system_volume: u16,
     /// Echo cancellation preference. None enables it automatically for mixed recordings.
     pub echo_cancellation: Option<bool>,
     /// Single-session audio codec (`"FLAC 16kHz"`, `"OGG Vorbis"`, or `"WAV 16kHz"`).
@@ -67,6 +72,9 @@ impl Default for AppConfig {
             input_source: "mic".to_owned(),
             mic_device: "default".to_owned(),
             mic_noise_suppression: false,
+            auto_gain: true,
+            mic_volume: 100,
+            system_volume: 100,
             echo_cancellation: None,
             audio_codec: "FLAC 16kHz".to_owned(),
             asr_mode: "local".to_owned(),
@@ -312,6 +320,10 @@ pub struct StartSessionRequest {
     pub mic_device: Option<String>,
     /// Override the configured microphone noise suppression.
     pub mic_noise_suppression: Option<bool>,
+    /// Override the saved automatic gain and recording levels for this session.
+    pub auto_gain: Option<bool>,
+    pub mic_volume: Option<u16>,
+    pub system_volume: Option<u16>,
     /// Override the configured echo cancellation preference for this session.
     pub echo_cancellation: Option<bool>,
     /// Optional codec override (`"FLAC 16kHz"`, `"WAV 16kHz"`, `"OGG Vorbis"`).
@@ -340,6 +352,9 @@ impl StartSessionRequest {
         self.mic_device.get_or_insert(cfg.mic_device);
         self.mic_noise_suppression
             .get_or_insert(cfg.mic_noise_suppression);
+        self.auto_gain.get_or_insert(cfg.auto_gain);
+        self.mic_volume.get_or_insert(cfg.mic_volume);
+        self.system_volume.get_or_insert(cfg.system_volume);
         self.echo_cancellation = self.echo_cancellation.or(cfg.echo_cancellation);
         self.codec.get_or_insert(cfg.audio_codec);
         self.asr_mode.get_or_insert(cfg.asr_mode);

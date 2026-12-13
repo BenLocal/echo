@@ -38,6 +38,9 @@ function normalizeConfig(cfg: Partial<AppConfig>) {
     inputSource: cfg.inputSource === "mixed" ? "mixed" : "mic",
     micDevice: cfg.micDevice || "default",
     micNoiseSuppression: cfg.micNoiseSuppression ?? false,
+    autoGain: cfg.autoGain ?? true,
+    micVolume: clamp(Math.round(cfg.micVolume ?? 100), 200),
+    systemVolume: clamp(Math.round(cfg.systemVolume ?? 100), 200),
     echoCancellation: cfg.echoCancellation ?? null,
     audioCodec: cfg.audioCodec || "FLAC 16kHz",
     asrMode: cfg.asrMode === "cloud" ? "cloud" : "local",
@@ -66,6 +69,9 @@ export const autoLaunch = field("autoLaunch");
 export const inputSource = field("inputSource");
 export const micDevice = field("micDevice");
 export const micNoiseSuppression = field("micNoiseSuppression");
+export const autoGain = field("autoGain");
+export const micVolume = field("micVolume");
+export const systemVolume = field("systemVolume");
 export const echoCancellation = field("echoCancellation");
 export const audioCodec = field("audioCodec");
 export const asrMode = field("asrMode");

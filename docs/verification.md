@@ -112,6 +112,18 @@ FLAC 改为流式编码，使用 2048 采样点的块和自适应线性预测。
 
 两者同时开启时，计算耗时下降 23.6%，加速 1.31×。独立测量 10 秒 48 kHz 双声道重采样由 0.953 ms 降到 0.043 ms，约 22.4×。同一次录音中排空、关闭再启用 GTCRN 由 16.82 ms 降到 0.99 ms，约 17.1×。初次启用仍需创建模型。
 
+### 自动增益与混音限幅
+
+`make bench BASE=b28d776` 按 10 ms 一帧测量。GTCRN、AEC3 均开启时，加入双路自动增益和混音限幅后，每帧计算耗时 p95 从 0.563 ms 增至 0.611 ms。限幅器另缓冲一帧用于提前压低峰值，停止时会排空。对两路同时输入振幅 0.88 的同相正弦波，原先逐样本截幅会有 9,845 个采样触顶，现有输出 16,000 个采样均未触顶。
+
+使用 SenseVoice 自带的 `test_wavs/zh.wav`，可用以下命令单独测录音电平。
+
+```sh
+ECHO_TEST_WAV=/path/to/test_wavs/zh.wav cargo test --release --locked --manifest-path ext/echo-native/Cargo.toml --lib speech_balance -- --ignored --nocapture
+```
+
+两路分别回放同一段 PCM，手动音量均为 100%，取第三遍的 RMS。麦克风比系统低 20 dB 时，麦克风从 −37.6 dBFS 升至 −20.6 dBFS，系统从 −17.6 dBFS 调整到 −19.4 dBFS。交换输入音量后，两路分别为 −19.4 和 −20.8 dBFS。该测试只覆盖混音器，未测硬件、房间回声或不同说话者的主观响度。
+
 ### 本地 SenseVoice
 
 [原生对照](../ext/echo-native/examples/sensevoice.rs) 使用相同的 Sherpa ONNX 1.13.8 CPU 库、同一份 SenseVoice INT8 和 Silero VAD。输入为本地模型附带的普通话 `test_wavs/zh.wav`，16 kHz 单声道共 89,472 个采样点，即 5.592 秒。沿用真实模型回归测试的 250 ms 静音阈值。按 100 ms 分块直接调用同步引擎，单独测识别，不含设备、音频效果、跨线程调度和界面。

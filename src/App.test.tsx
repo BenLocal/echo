@@ -97,6 +97,17 @@ describe("Echo desktop application", () => {
     expect((await EchoNative.getConfig()).micNoiseSuppression).toBe(true);
     await app.press("id:mic-noise-off");
     expect((await EchoNative.getConfig()).micNoiseSuppression).toBe(false);
+    expect((await EchoNative.getConfig()).autoGain).toBe(true);
+    await app.press("id:auto-gain-off");
+    expect((await EchoNative.getConfig()).autoGain).toBe(false);
+    await app.drag("label:麦克风音量", { x: 30 });
+    const levels = await EchoNative.getConfig();
+    expect(levels.micVolume).toBeGreaterThan(100);
+    expect(levels.systemVolume).toBe(100);
+    await app.drag("label:系统音量", { x: -30 });
+    expect((await EchoNative.getConfig()).systemVolume).toBeLessThan(100);
+    await app.press("id:auto-gain-on");
+    await EchoNative.saveConfig({ ...levels, micVolume: 100, autoGain: true });
 
     await app.press("id:settings-tab-asr");
     await app.waitUntil(() => app.texts().some((t) => t.includes("语音转写设置")));
@@ -213,7 +224,7 @@ describe("Echo desktop application", () => {
     await app.waitUntil(() => app.texts().includes("监听中"));
     const engine = await EchoNative.getRecordingAsrEngine(created.id);
     expect(engine).toBeTruthy();
-    await EchoNative.saveConfig({ ...config, micNoiseSuppression: true });
+    await EchoNative.saveConfig({ ...config, micNoiseSuppression: true, autoGain: false, micVolume: 150, systemVolume: 50 });
     const enabled = await waitForSegments(created.id, 1);
     expect(enabled.length).toBeGreaterThanOrEqual(1);
     await app.waitFor("id:segment-row-" + enabled[0].id);

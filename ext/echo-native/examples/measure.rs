@@ -12,6 +12,9 @@ use echo_native::audio::resampler::{self, MonoResampler};
 mod denoise;
 #[path = "../src/audio/echo_cancel.rs"]
 mod echo_cancel;
+#[path = "../src/audio/mixer.rs"]
+#[allow(dead_code)]
+mod mixer;
 use echo_native::audio::writer::write_flac_i16;
 use echo_native::db::Database;
 use echo_native::player::PlayerController;
@@ -46,9 +49,9 @@ fn measure_switch() -> Result<()> {
     let mut switches = Vec::new();
     let input: Vec<f32> = (0..1617).map(|i| (i as f32 * 0.031).sin() * 0.1).collect();
     for i in 0..=21 {
-        let pcm = filter.process(&input, Vec::new());
+        let (pcm, _) = filter.process(&input, Vec::new());
         let start = Instant::now();
-        let tail = filter.flush();
+        let (tail, _) = filter.flush();
         drop(filter);
         filter = enable()?;
         let end = Instant::now();
@@ -65,6 +68,11 @@ fn measure_dsp(denoise: bool, aec: bool) -> Result<()> {
     let model_start = Instant::now();
     let mut filter = denoise.then(denoise::MicDenoiser::new).transpose()?;
     let mut echo = aec.then(echo_cancel::EchoCanceller::new);
+    let mut mixer = mixer::Mixer::new(mixer::MixSettings {
+        auto_gain: true,
+        mic: 100,
+        system: 100,
+    });
     let setup = model_start.elapsed().as_secs_f64() * 1000.0;
     let mut resampler = MonoResampler::new(48000, 2);
     let mut timings = Vec::new();
@@ -84,32 +92,32 @@ fn measure_dsp(denoise: bool, aec: bool) -> Result<()> {
         let start = Instant::now();
         let mut pcm = Vec::with_capacity(160);
         resampler.push_interleaved(&input, &mut pcm);
-        let (mut pcm, render) = match echo.as_mut() {
+        let (pcm, render) = match echo.as_mut() {
             Some(aec) => aec.process(&pcm, &render),
             None => (pcm, render),
         };
-        if let Some(gtcrn) = filter.as_mut() {
-            if !pcm.is_empty() {
-                pcm = gtcrn.process(&pcm, render);
-            }
-        } else {
-            denoise::mix_system_audio(&mut pcm, render);
-        }
-        count += black_box(&pcm).len();
+        let (pcm, render) = match filter.as_mut() {
+            Some(gtcrn) if !pcm.is_empty() => gtcrn.process(&pcm, render),
+            _ => (pcm, render),
+        };
+        count += black_box(mixer.process(&pcm, render)).len();
         if i >= 100 {
             timings.push(start.elapsed().as_secs_f64() * 1e6);
         }
     }
     if let Some(mut echo) = echo {
         let (tail, render) = echo.flush();
-        count += match filter.as_mut() {
-            Some(gtcrn) => gtcrn.process(&tail, render).len(),
-            None => tail.len(),
+        let (pcm, render) = match filter.as_mut() {
+            Some(gtcrn) => gtcrn.process(&tail, render),
+            None => (tail, render),
         };
+        count += mixer.process(&pcm, render).len();
     }
     if let Some(mut filter) = filter {
-        count += filter.flush().len();
+        let (pcm, render) = filter.flush();
+        count += mixer.process(&pcm, render).len();
     }
+    count += mixer.flush().len();
     assert_eq!(count, 1100 * 160);
     timings.sort_by(f64::total_cmp);
     println!(

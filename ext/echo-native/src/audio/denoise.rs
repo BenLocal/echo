@@ -78,31 +78,24 @@ impl MicDenoiser {
         })
     }
 
-    pub(super) fn process(&mut self, mic: &[f32], system: Vec<i16>) -> Vec<f32> {
+    pub(super) fn process(&mut self, mic: &[f32], system: Vec<i16>) -> (Vec<f32>, Vec<i16>) {
         let padding = mic.len().saturating_sub(system.len());
         self.system_samples
             .extend(system.into_iter().take(mic.len()));
         self.system_samples.extend(std::iter::repeat_n(0, padding));
         let samples = self.model.run(mic, TARGET_SAMPLE_RATE as i32).samples;
-        self.mix_pending_system(samples)
+        self.aligned(samples)
     }
 
-    pub(super) fn flush(&mut self) -> Vec<f32> {
+    pub(super) fn flush(&mut self) -> (Vec<f32>, Vec<i16>) {
         let tail = self.model.flush().samples;
         self.model.reset();
-        self.mix_pending_system(tail)
+        self.aligned(tail)
     }
 
-    fn mix_pending_system(&mut self, mut mic: Vec<f32>) -> Vec<f32> {
+    fn aligned(&mut self, mic: Vec<f32>) -> (Vec<f32>, Vec<i16>) {
         let frames = mic.len().min(self.system_samples.len());
-        mix_system_audio(&mut mic, self.system_samples.drain(..frames));
-        mic
-    }
-}
-
-pub(super) fn mix_system_audio(mic: &mut [f32], system: impl IntoIterator<Item = i16>) {
-    for (mic, system) in mic.iter_mut().zip(system) {
-        *mic = (*mic + f32::from(system) / 32768.0).clamp(-1.0, 1.0);
+        (mic, self.system_samples.drain(..frames).collect())
     }
 }
 
@@ -118,9 +111,9 @@ mod tests {
                 .collect();
             let mut output: Vec<_> = samples
                 .chunks(217)
-                .flat_map(|chunk| d.process(chunk, vec![(seed % 8192) as i16; chunk.len()]))
+                .flat_map(|chunk| d.process(chunk, vec![(seed % 8192) as i16; chunk.len()]).0)
                 .collect();
-            output.extend(d.flush());
+            output.extend(d.flush().0);
             assert_eq!(output.len(), samples.len());
             assert!(d.system_samples.is_empty());
             output
@@ -148,12 +141,12 @@ mod tests {
         let mut output = Vec::new();
         for (index, size) in [160, 320, 609, 240, 1, 512].into_iter().enumerate() {
             let system = vec![((index + 1) * 1000) as i16; size / 2];
-            expected.extend(system.iter().map(|&v| f32::from(v) / 32768.0));
-            expected.extend(std::iter::repeat_n(0.0, size - system.len()));
-            output.extend(denoiser.process(&vec![0.0; size], system));
+            expected.extend_from_slice(&system);
+            expected.extend(std::iter::repeat_n(0, size - system.len()));
+            output.extend(denoiser.process(&vec![0.0; size], system).1);
         }
         assert!(output.len() < expected.len());
-        output.extend(denoiser.flush());
+        output.extend(denoiser.flush().1);
         assert_eq!(output, expected);
     }
 }
