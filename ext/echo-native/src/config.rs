@@ -36,6 +36,14 @@ struct EncryptedAsr {
     data: String,
 }
 
+// NSH exposes its app directory only on the engine thread. Keep the
+// resolved default available to recording, download and preload workers.
+static DEFAULT_DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub(crate) fn default_data_dir() -> Option<&'static Path> {
+    DEFAULT_DATA_DIR.get().map(PathBuf::as_path)
+}
+
 /// Resolves the root `<app_data_dir>` for Echo and ensures subdirectories exist.
 pub fn resolve_data_dir() -> Result<PathBuf> {
     if let Ok(env_dir) = std::env::var("ECHO_DATA_DIR") {
@@ -47,15 +55,11 @@ pub fn resolve_data_dir() -> Result<PathBuf> {
         }
     }
 
-    if let Some(dir) = nsh_core::data_dir() {
-        ensure_layout(&dir)?;
-        return Ok(dir);
-    }
-
-    let proj = ProjectDirs::from("dev", "echo", "Echo")
+    let dir = nsh_core::data_dir()
+        .or_else(|| ProjectDirs::from("dev", "echo", "Echo").map(|p| p.data_dir().to_owned()))
         .context("failed to determine platform application data directory")?;
-    let dir = proj.data_dir().to_path_buf();
     ensure_layout(&dir)?;
+    let _ = DEFAULT_DATA_DIR.set(dir.clone());
     Ok(dir)
 }
 

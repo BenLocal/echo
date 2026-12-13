@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use directories::ProjectDirs;
 use uuid::Uuid;
 
 use crate::asr::paraformer::{ParaformerAssets, ParaformerStreamingEngine};
@@ -16,17 +17,49 @@ const SENSEVOICE_NAME: &str = "SenseVoice Small";
 const PARAFORMER_NAME: &str = "Paraformer Streaming";
 const VAD_FALLBACK_NAME: &str = "VAD 回退（仅检测语音）";
 
-fn model_search_roots(data_dir: &Path) -> Vec<PathBuf> {
+fn push_unique(roots: &mut Vec<PathBuf>, path: PathBuf) {
+    if !roots.iter().any(|existing| existing == &path) {
+        roots.push(path);
+    }
+}
+
+fn model_search_roots_with(
+    data_dir: &Path,
+    env_models_dir: Option<&str>,
+    env_data_dir: Option<&str>,
+    host_data_dir: Option<&Path>,
+    legacy_data_dir: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Ok(env_dir) = std::env::var("ECHO_ASR_MODELS_DIR") {
-        let trimmed = env_dir.trim();
-        if !trimmed.is_empty() {
-            roots.push(PathBuf::from(trimmed));
+    if let Some(trimmed) = env_models_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(&mut roots, PathBuf::from(trimmed));
+    }
+    push_unique(&mut roots, data_dir.join("models"));
+    let isolated =
+        env_data_dir.is_some_and(|s| !s.trim().is_empty()) || host_data_dir != Some(data_dir);
+    if !isolated {
+        if let Some(parent) = data_dir.parent() {
+            push_unique(&mut roots, parent.join("dev.echo.app").join("models"));
+        }
+        if let Some(legacy) = legacy_data_dir {
+            push_unique(&mut roots, legacy.join("models"));
         }
     }
-    roots.push(data_dir.join("models"));
-    roots.push(PathBuf::from("third_party/asr-models"));
+    push_unique(&mut roots, PathBuf::from("third_party/asr-models"));
     roots
+}
+
+fn model_search_roots(data_dir: &Path) -> Vec<PathBuf> {
+    let env_models = std::env::var("ECHO_ASR_MODELS_DIR").ok();
+    let env_data = std::env::var("ECHO_DATA_DIR").ok();
+    let legacy_data = ProjectDirs::from("dev", "echo", "Echo").map(|p| p.data_dir().to_path_buf());
+    model_search_roots_with(
+        data_dir,
+        env_models.as_deref(),
+        env_data.as_deref(),
+        crate::config::default_data_dir(),
+        legacy_data.as_deref(),
+    )
 }
 
 const SV_DIR: &str = "sensevoice-small";
@@ -34,23 +67,26 @@ const PF_DIR: &str = "paraformer-streaming";
 
 /// An explicit installation wins over an unpacked release in the same root.
 /// Keep incomplete installations out of the UI and try the next directory.
-fn model_dirs(data: &Path, folder: &str, prefix: &str) -> impl Iterator<Item = PathBuf> {
-    model_search_roots(data)
+fn model_dirs_in(roots: Vec<PathBuf>, folder: &str, prefix: &str) -> impl Iterator<Item = PathBuf> {
+    let prefix = prefix.to_owned();
+    let folder = folder.to_owned();
+    roots
         .into_iter()
         .flat_map(move |root| {
+            let prefix_ref = prefix.clone();
             let releases = std::fs::read_dir(&root)
                 .into_iter()
                 .flatten()
                 .flatten()
-                .filter(move |e| e.file_name().to_string_lossy().starts_with(prefix))
+                .filter(move |e| e.file_name().to_string_lossy().starts_with(&prefix_ref))
                 .map(|e| e.path());
-            std::iter::once(root.join(folder)).chain(releases)
+            std::iter::once(root.join(&folder)).chain(releases)
         })
         .filter(|dir| dir.join("tokens.txt").is_file())
 }
 
-pub fn resolve_sensevoice_assets(data: &Path) -> Option<SenseVoiceAssets> {
-    model_dirs(data, SV_DIR, "sherpa-onnx-sense-voice").find_map(|dir| {
+fn resolve_sensevoice_in(roots: Vec<PathBuf>) -> Option<SenseVoiceAssets> {
+    model_dirs_in(roots, SV_DIR, "sherpa-onnx-sense-voice").find_map(|dir| {
         let first = |paths: [PathBuf; 2]| paths.into_iter().find(|p| p.is_file());
         Some(SenseVoiceAssets {
             model: first([dir.join("model.int8.onnx"), dir.join("model.onnx")])?,
@@ -63,8 +99,17 @@ pub fn resolve_sensevoice_assets(data: &Path) -> Option<SenseVoiceAssets> {
     })
 }
 
+pub fn resolve_sensevoice_assets(data: &Path) -> Option<SenseVoiceAssets> {
+    resolve_sensevoice_in(model_search_roots(data))
+}
+
 pub fn resolve_paraformer_assets(data: &Path) -> Option<ParaformerAssets> {
-    model_dirs(data, PF_DIR, "sherpa-onnx-streaming-paraformer").find_map(|dir| {
+    model_dirs_in(
+        model_search_roots(data),
+        PF_DIR,
+        "sherpa-onnx-streaming-paraformer",
+    )
+    .find_map(|dir| {
         let mut models: Vec<_> = std::fs::read_dir(&dir)
             .ok()?
             .flatten()
@@ -264,5 +309,101 @@ impl AsrEngine for LocalVadAsrEngine {
             self.emit_final(start_ms, end_ms);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn write_fake_sensevoice(models_root: &Path) {
+        let sv = models_root.join("sensevoice-small");
+        fs::create_dir_all(&sv).unwrap();
+        fs::write(sv.join("model.int8.onnx"), b"model").unwrap();
+        fs::write(sv.join("tokens.txt"), b"tokens").unwrap();
+        fs::write(models_root.join("silero_vad.onnx"), b"vad").unwrap();
+    }
+
+    #[test]
+    fn host_data_dir_falls_back_to_release_and_legacy_model_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let app_data = tmp.path().join("dev.echo.app");
+        let dev_data = tmp.path().join("dev.echo.app.dev");
+        let legacy_data = tmp.path().join("dev.echo.Echo");
+
+        let roots_app =
+            model_search_roots_with(&app_data, None, None, Some(&app_data), Some(&legacy_data));
+        assert_eq!(
+            roots_app,
+            vec![
+                app_data.join("models"),
+                legacy_data.join("models"),
+                PathBuf::from("third_party/asr-models"),
+            ]
+        );
+
+        let roots_dev =
+            model_search_roots_with(&dev_data, None, None, Some(&dev_data), Some(&legacy_data));
+        assert_eq!(
+            roots_dev,
+            vec![
+                dev_data.join("models"),
+                app_data.join("models"),
+                legacy_data.join("models"),
+                PathBuf::from("third_party/asr-models"),
+            ]
+        );
+
+        write_fake_sensevoice(&legacy_data.join("models"));
+        let resolved_legacy = resolve_sensevoice_in(roots_dev.clone()).unwrap();
+        assert!(
+            resolved_legacy
+                .model
+                .starts_with(legacy_data.join("models"))
+        );
+
+        write_fake_sensevoice(&app_data.join("models"));
+        let resolved_app = resolve_sensevoice_in(roots_dev).unwrap();
+        assert!(resolved_app.model.starts_with(app_data.join("models")));
+    }
+
+    #[test]
+    fn isolated_or_env_overridden_runs_do_not_pick_up_host_fallbacks() {
+        let tmp = TempDir::new().unwrap();
+        let custom = tmp.path().join("isolated");
+        let host = tmp.path().join("dev.echo.app");
+        let legacy = tmp.path().join("dev.echo.Echo");
+        write_fake_sensevoice(&host.join("models"));
+        write_fake_sensevoice(&legacy.join("models"));
+
+        let roots_temp = model_search_roots_with(&custom, None, None, Some(&host), Some(&legacy));
+        assert_eq!(
+            roots_temp,
+            vec![
+                custom.join("models"),
+                PathBuf::from("third_party/asr-models")
+            ]
+        );
+
+        let roots_env =
+            model_search_roots_with(&host, None, Some("/tmp/custom"), Some(&host), Some(&legacy));
+        assert_eq!(
+            roots_env,
+            vec![host.join("models"), PathBuf::from("third_party/asr-models")]
+        );
+
+        let override_dir = tmp.path().join("override-models");
+        write_fake_sensevoice(&override_dir);
+        let roots_override = model_search_roots_with(
+            &host,
+            Some(override_dir.to_str().unwrap()),
+            None,
+            Some(&host),
+            Some(&legacy),
+        );
+        let resolved = resolve_sensevoice_in(roots_override).unwrap();
+        assert!(resolved.model.starts_with(&override_dir));
     }
 }

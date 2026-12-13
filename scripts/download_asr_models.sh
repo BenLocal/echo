@@ -21,9 +21,9 @@ if [[ -z "${DEST:-}" ]]; then
   if [[ -n "${ECHO_DATA_DIR:-}" ]]; then
     DEST="$ECHO_DATA_DIR/models"
   elif [[ "$(uname -s)" == "Darwin" ]]; then
-    DEST="$HOME/Library/Application Support/dev.echo.Echo/models"
+    DEST="$HOME/Library/Application Support/dev.echo.app/models"
   else
-    DEST="${XDG_DATA_HOME:-$HOME/.local/share}/echo/models"
+    DEST="${XDG_DATA_HOME:-$HOME/.local/share}/dev.echo.app/models"
   fi
 fi
 
