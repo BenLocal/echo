@@ -5,10 +5,12 @@ import json
 import os
 import platform
 import plistlib
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def put(path, text, *, executable=False):
@@ -129,7 +131,98 @@ cc = "1.2"
     print("Plugin presence follows the active checkout even with a shared target directory")
 
 
+def check_launch_stderr(root):
+    """Verify afd95a2: ECHO_IST_TIMING forwards stderr via tail and cleans up background pids."""
+    ws = root / "launch"
+    script = ws / "scripts/dev-macos-app.sh"
+    put(script, Path("scripts/dev-macos-app.sh").read_text(), executable=True)
+    shutil.copy2("nsh.json", ws / "nsh.json")
+    put(ws / ".nsh/rust-describe/Cargo.toml",
+        '[package]\nname="nsh-app-echo-native-macos-host"\nversion="0.1.0"\nedition="2024"\n')
+    put(ws / ".nsh/rust-describe/src/main.rs", "fn main() {}\n")
+    bin_dir = ws / "bin"
+    put(bin_dir / "codesign", "#!/bin/sh\nexit 0\n", executable=True)
+    pid_file = ws / "nsh.pid"
+    put(bin_dir / "nsh", f"""#!/bin/sh
+echo $$ > "{pid_file}"
+exec sleep 30
+""", executable=True)
+    put(bin_dir / "nc", f"""#!/bin/sh
+test -f "{pid_file}"
+""", executable=True)
+    open_args = ws / "open_args.json"
+    put(bin_dir / "open", f"""#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+Path({str(open_args)!r}).write_text(json.dumps(args))
+if "--stderr" in args:
+    log = Path(args[args.index("--stderr") + 1])
+    log.write_text(os.environ.get("STUB_STDERR", ""))
+    time.sleep(0.15)
+sys.exit(int(os.environ.get("STUB_EXIT", "0")))
+""", executable=True)
+
+    base_env = {
+        **os.environ,
+        "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+        "NSH": str(bin_dir / "nsh"),
+        "CARGO_NET_OFFLINE": "true",
+    }
+    base_env.pop("CARGO_TARGET_DIR", None)
+    subprocess.run([script, "--prepare-only"], cwd=ws, env=base_env,
+                   check=True, stdout=subprocess.DEVNULL)
+
+    rng = random.Random(202604)
+    cases = 0
+    for timing in (None, "", "0", "1", "2"):
+        for code in (0, 1):
+            pid_file.unlink(missing_ok=True)
+            open_args.unlink(missing_ok=True)
+            for p in (ws / ".nsh/dev").glob("stderr.*"):
+                p.unlink()
+            lines = [f"trace-{rng.randint(1000, 9999)}-{i}" for i in range(rng.randint(2, 5))]
+            payload = "\n".join(lines) + "\n"
+            env = {**base_env, "STUB_EXIT": str(code), "STUB_STDERR": payload}
+            if timing is None:
+                env.pop("ECHO_IST_TIMING", None)
+            else:
+                env["ECHO_IST_TIMING"] = timing
+
+            res = subprocess.run([script], cwd=ws, env=env, text=True, capture_output=True)
+            assert res.returncode == code, (timing, code, res.returncode, res.stderr)
+            args = json.loads(open_args.read_text())
+            bundle = str(ws / ".nsh/dev/EchoDev.app")
+            assert args[:2] == ["-n", "-W"], args
+            server_pid = int(pid_file.read_text().strip())
+            time.sleep(0.05)
+            try:
+                os.kill(server_pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise AssertionError(f"leaked nsh pid {server_pid} for {timing=} {code=}")
+
+            stderr_files = list((ws / ".nsh/dev").glob("stderr.*"))
+            if timing == "1":
+                assert args[2:5] == ["--env", "ECHO_IST_TIMING=1", "--stderr"], args
+                log_path = args[5]
+                assert args[6] == bundle and args[7] == "--args", args
+                assert len(stderr_files) == 1 and str(stderr_files[0]) == log_path, stderr_files
+                assert f"EchoDev stderr: {log_path}" in res.stdout, res.stdout
+                for line in lines:
+                    assert line in res.stdout, (line, res.stdout)
+                pg = subprocess.run(["pgrep", "-f", log_path], capture_output=True, text=True)
+                assert pg.returncode != 0, f"leaked tail process: {pg.stdout}"
+            else:
+                assert args[2:4] == [bundle, "--args"], args
+                assert not stderr_files, stderr_files
+            cases += 1
+    print(f"Launch stderr forwarding and cleanup verified across {cases} env/exit cases")
+
+
 with tempfile.TemporaryDirectory(prefix="echo dev ") as tmp:
     check_capture_metadata(Path(tmp))
     verify(Path(tmp))
+    check_launch_stderr(Path(tmp))
     check_plugin_switch(Path(tmp))

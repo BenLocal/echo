@@ -1,7 +1,7 @@
 """Z3 checks of Echo's transition models. Run with python3 verification/prove.py."""
 from z3 import (
-    And, Array, BoolSort, Bools, If, Implies, IntSort, Ints, Not, Or,
-    Select, Solver, Store, sat, unsat, Reals, Strings, Length, Contains, BitVecs,
+    And, Array, Bool, BoolSort, Bools, If, Implies, IntSort, Ints, Not, Or,
+    RealVal, Select, Solver, Store, sat, unsat, Reals, Strings, Length, Contains, BitVecs,
 )
 
 proved = 0
@@ -572,6 +572,91 @@ def interface():
           And(finish_ms >= t, Implies(start > t, later > t)))
 
 
+def mixer():
+    zmin = lambda a, b: If(a <= b, a, b)
+    zmax = lambda a, b: If(a >= b, a, b)
+    clamp = lambda v, lo, hi: zmax(lo, zmin(hi, v))
+
+    limit = RealVal(94) / 100
+    peak, prev_peak, gain, t, s = Reals("peak prev_peak gain t s")
+    prev_ceiling = If(prev_peak > limit, limit / prev_peak, RealVal(1))
+    ceiling = If(peak > limit, limit / peak, RealVal(1))
+    recovered = gain + (1 - gain) / 75
+    end = zmin(recovered, zmin(prev_ceiling, ceiling))
+    valid_limiter = [peak >= 0, prev_peak >= 0, gain > 0, gain <= prev_ceiling, prev_ceiling <= 1]
+    check("limiter end gain keeps both buffered and incoming ceilings", valid_limiter,
+          And(end > 0, end <= prev_ceiling, end <= ceiling, end <= 1))
+    ramp_gain = gain + (end - gain) * t
+    check("limiter lookahead ramp bounds the buffered block",
+          valid_limiter + [t >= 0, t <= 1, s >= -prev_peak, s <= prev_peak],
+          And(-limit <= s * ramp_gain, s * ramp_gain <= limit))
+    check("without lookahead a step peak exceeds the limiter ceiling",
+          valid_limiter + [peak > limit, gain > ceiling],
+          peak * gain <= limit, witness=True)
+
+    # 10 ms mixer frames (160) plus 2 ms limiter lookahead (32): strictly < 192 buffered.
+    in_prev, used, lim_len, k = Ints("in_prev used lim_len k")
+    frames = (used + k) / 160
+    next_used = (used + k) % 160
+    emitted_now = If(frames > 0, If(lim_len == 0, frames * 160 - 32, frames * 160), 0)
+    next_lim = If(frames > 0, 32, lim_len)
+    emitted_prev = in_prev - used - lim_len
+    check("mixer preserves sample count and bounds buffering below 192",
+          [in_prev >= 0, used >= 0, used < 160, lim_len >= 0, lim_len <= 32,
+           used + lim_len <= in_prev, k >= 0, Or(lim_len == 0, lim_len == 32)],
+          And(next_used + next_lim < 192,
+              emitted_prev + emitted_now + next_used + next_lim == in_prev + k))
+
+    max_gain, desired = Reals("max_gain desired")
+    rate = If(desired < gain, RealVal(12) / 100, RealVal(2) / 100)
+    next_gain = gain + (desired - gain) * rate
+    check("level target stays within [0.25, max] and moves monotonically toward desired",
+          [max_gain >= RealVal(1) / 4, gain >= RealVal(1) / 4, gain <= max_gain,
+           desired >= RealVal(1) / 4, desired <= max_gain],
+          And(next_gain >= RealVal(1) / 4, next_gain <= max_gain,
+              Implies(desired < gain, And(desired <= next_gain, next_gain <= gain)),
+              Implies(desired >= gain, And(gain <= next_gain, next_gain <= desired))))
+    _ = clamp
+
+
+def sensevoice():
+    zmin = lambda a, b: If(a <= b, a, b)
+    zmax = lambda a, b: If(a >= b, a, b)
+    clamp = lambda v, lo, hi: zmax(lo, zmin(hi, v))
+
+    p1, p2 = Ints("p1 p2")
+    rev1, rev2 = clamp(p1 / 8, 4800, 9600), clamp(p2 / 8, 4800, 9600)
+    check("revision interval is bounded in [4800, 9600] and monotonic",
+          [p1 >= 0, p2 >= p1],
+          And(4800 <= rev1, rev1 <= 9600, rev1 <= rev2))
+
+    buf_start, seg_start, committed = Ints("buf_start seg_start committed")
+    onset = seg_start - buf_start
+    cap = If(seg_start > committed, seg_start - committed, 0)
+    lead = zmin(onset, cap)
+    check("onset lead respects committed watermark and pre-roll bounds",
+          [0 <= buf_start, buf_start <= seg_start, committed >= 0],
+          And(0 <= lead, lead <= onset,
+              Implies(seg_start >= committed, seg_start - lead >= committed),
+              Implies(seg_start < committed, lead == 0)))
+    check("uncapped onset restoration can cross committed watermark",
+          [0 <= buf_start, buf_start <= seg_start, committed >= 0, seg_start >= committed],
+          seg_start - onset >= committed, witness=True)
+
+    window_len, context, overlap, forced = Ints("window_len context overlap forced")
+    has_forced = Bool("has_forced")
+    check("former forced cut <= overlap stalls bounded decode",
+          [window_len > overlap, overlap >= 0, 0 <= forced, forced <= overlap],
+          forced - zmin(overlap, forced) >= 1, witness=True)
+    min_cut = zmax(context, overlap) + 1
+    cut = If(And(has_forced, forced >= min_cut, forced <= window_len), forced, window_len)
+    next_ctx = zmin(overlap, cut)
+    advance = cut - next_ctx
+    check("bounded cut step strictly advances decode window",
+          [window_len >= 2, 0 <= context, context < window_len, 0 <= overlap, overlap < window_len],
+          And(cut > context, cut <= window_len, next_ctx <= overlap, advance >= 1))
+
+
 if __name__ == "__main__":
     archive()
     lifecycle()
@@ -579,4 +664,6 @@ if __name__ == "__main__":
     signal()
     timing()
     interface()
+    mixer()
+    sensevoice()
     print(f"{proved} negations unsatisfiable, {examples} counterexamples to weaker or former rules")

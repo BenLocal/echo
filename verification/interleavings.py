@@ -103,6 +103,10 @@ def recording_step(state, actor, op):
         return replace(state, tail_stored=state.row)
     if op == "unprotect":
         return replace(state, draining=False)
+    if op == "panic":
+        return state
+    if op == "panic-guarded":
+        return replace(state, draining=False)
     if op == "check":
         return replace(state, delete_allowed=not state.active and not state.draining)
     if op == "delete-row":
@@ -119,6 +123,55 @@ def protected_session(state, done):
     # A successful delete can only follow finalization of this active recording.
     return ((not state.removed or state.finalized)
             and (not done or (state.finalized and state.file == state.row)))
+
+
+@dataclass(frozen=True)
+class DualRecorder:
+    active: int | None = 0
+    draining: frozenset = frozenset()
+    rows: frozenset = frozenset([0])
+    files: frozenset = frozenset()
+    finalized: frozenset = frozenset()
+    tail_stored: frozenset = frozenset()
+    delete_ok: bool = False
+    removed: bool = False
+
+
+def dual_step(state, actor, op):
+    if op == "take0":
+        return replace(state, active=None)
+    if op == "protect0":
+        return replace(state, draining=state.draining | {0})
+    if op == "publish0":
+        return replace(state, files=state.files | {0})
+    if op == "finalize0":
+        return replace(state, finalized=state.finalized | ({0} if 0 in state.rows else set()))
+    if op == "last-words0":
+        return replace(state, tail_stored=state.tail_stored | ({0} if 0 in state.rows else set()))
+    if op == "unprotect0":
+        return replace(state, draining=state.draining - {0})
+    if op == "wait-free":
+        return None if state.active is not None else state
+    if op == "start1":
+        return replace(state, active=1, rows=state.rows | {1})
+    if op == "check0":
+        return replace(state, delete_ok=(state.active != 0) and (0 not in state.draining))
+    if op == "delete-row0":
+        if state.delete_ok:
+            return replace(state, rows=state.rows - {0}, removed=True)
+        return state
+    if op == "unlink0":
+        return replace(state, files=state.files - {0}) if state.removed else state
+    raise ValueError((actor, op))
+
+
+def dual_protects_tail(state, done):
+    return ((not state.removed or (0 in state.finalized and 0 in state.tail_stored))
+            and (state.active != 1 or 1 in state.rows)
+            and (not done or (0 in state.finalized and 0 in state.tail_stored
+                              and not state.draining
+                              and (0 in state.files) == (0 in state.rows)
+                              and state.active == 1)))
 
 
 @dataclass(frozen=True)
@@ -267,6 +320,23 @@ def check_interleavings():
     explore([cloud, delete], Recorder(), recording_step, protects_tail)
     early = "acquire take protect release publish finalize unprotect last-words".split()
     explore([early, delete], Recorder(), recording_step, protects_tail, expect_counterexample=True)
+
+    def draining_clears(state, done):
+        return protected_session(state, done) and (not done or not state.draining)
+
+    raw_panic = "acquire take protect release publish finalize panic".split()
+    guarded_panic = "acquire take protect release publish finalize panic-guarded".split()
+    explore([raw_panic, delete], Recorder(), recording_step, draining_clears,
+            expect_counterexample=True)
+    explore([guarded_panic, delete], Recorder(), recording_step, draining_clears)
+
+    cloud0 = "acquire take0 protect0 release publish0 finalize0 last-words0 unprotect0".split()
+    early0 = "acquire take0 protect0 release publish0 finalize0 unprotect0 last-words0".split()
+    start1 = "wait-free acquire start1 release".split()
+    delete0 = "acquire check0 delete-row0 unlink0 release".split()
+    explore([cloud0, start1, delete0], DualRecorder(), dual_step, dual_protects_tail)
+    explore([early0, start1, delete0], DualRecorder(), dual_step, dual_protects_tail,
+            expect_counterexample=True)
 
     # One read unit per operation. A read blocks while both buffers are empty
     # and the sender is live. The extra read must observe EOF before join.
