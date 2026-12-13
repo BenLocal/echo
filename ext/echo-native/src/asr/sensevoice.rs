@@ -168,6 +168,9 @@ impl SenseVoiceStreamingEngine {
     }
 
     fn emit_partial(&mut self, text: String) {
+        if !has_caption_content(&text) {
+            return;
+        }
         let start_ms = samples_to_ms(self.buf_start.max(self.committed_until));
         let end_ms = samples_to_ms(self.buf_start + self.speech_buf.len() as u64);
         self.partial_sent = true;
@@ -180,14 +183,14 @@ impl SenseVoiceStreamingEngine {
     }
 
     fn emit_sentences(&mut self, text: &str, start: i64, end: i64) -> bool {
-        let sentences = split_sentences(text, start, end);
-        let emitted = !sentences.is_empty();
+        let mut emitted = false;
         for TimedSentence {
             text,
             start_ms,
             end_ms,
-        } in sentences
+        } in caption_sentences(text, start, end)
         {
+            emitted = true;
             let utterance_id =
                 std::mem::replace(&mut self.current_utterance_id, Uuid::new_v4().to_string());
             (self.sink)(AsrOutput::Final {
@@ -571,7 +574,7 @@ pub(crate) fn stable_prefix(tokens: &[String], timestamps: &[f32]) -> Option<Com
 
 fn prefix_commit(tokens: &[String], timestamps: &[f32], end: usize) -> Option<Commit> {
     let text = join_tokens(&tokens[..=end]);
-    if text.chars().all(|c| is_punct(c) || c.is_whitespace()) {
+    if !has_caption_content(&text) {
         return None;
     }
     let cut_secs = (timestamps[end + 1] - CUT_MARGIN_SECS)
@@ -617,7 +620,7 @@ pub(crate) fn drop_context(decoded: Decoded, context_secs: f32) -> Option<Decode
     let first = (first..decoded.tokens.len()).find(|&i| !is_sentence_end(&decoded.tokens[i]))?;
     let tokens = decoded.tokens[first..].to_vec();
     let text = join_tokens(&tokens);
-    if text.chars().all(|c| is_punct(c) || c.is_whitespace()) {
+    if !has_caption_content(&text) {
         return None;
     }
     Some(Decoded {
@@ -625,6 +628,22 @@ pub(crate) fn drop_context(decoded: Decoded, context_secs: f32) -> Option<Decode
         tokens,
         timestamps: decoded.timestamps[first..].to_vec(),
     })
+}
+
+fn has_caption_content(text: &str) -> bool {
+    text.chars().any(|c| !c.is_whitespace() && !is_punct(c))
+}
+
+// A complete VAD segment can decode to just "。". Keep the splitter lossless,
+// but never store a punctuation-only row or consume its utterance ID.
+pub(crate) fn caption_sentences(
+    text: &str,
+    start: i64,
+    end: i64,
+) -> impl Iterator<Item = TimedSentence> {
+    split_sentences(text, start, end)
+        .into_iter()
+        .filter(|row| has_caption_content(&row.text))
 }
 
 /// Splits finalized SenseVoice output into sentence rows proportional to character counts.

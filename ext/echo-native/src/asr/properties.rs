@@ -1,6 +1,6 @@
 use super::sensevoice::{
-    Decoded, audible_onset, drop_context, forced_cut, join_tokens, quiet_extension,
-    revision_interval, split_sentences, stable_prefix,
+    Decoded, audible_onset, caption_sentences, drop_context, forced_cut, join_tokens,
+    quiet_extension, revision_interval, split_sentences, stable_prefix,
 };
 use super::vad::VoiceActivityDetector;
 use super::*;
@@ -45,6 +45,18 @@ proptest! {
         if !text.trim().is_empty() {
             prop_assert_eq!(at, end);
         }
+    }
+
+    #[test]
+    fn punctuation_only_decodes_never_create_caption_rows(
+        marks in "[。！？，、；…!?., ]{1,24}",
+        word in "[a-zA-Z0-9你们]{1,10}"
+    ) {
+        prop_assert_eq!(caption_sentences(&marks, 0, 6874).count(), 0);
+        let mixed = format!("{marks}。{word}。");
+        let rows = caption_sentences(&mixed, 0, 6874).collect::<Vec<_>>();
+        prop_assert_eq!(rows.len(), 1);
+        prop_assert_eq!(&rows[0].text, &format!("{word}。"));
     }
 
     #[test]
