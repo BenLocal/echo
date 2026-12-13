@@ -384,11 +384,17 @@ impl SenseVoiceStreamingEngine {
             let commit = decoded
                 .as_ref()
                 .and_then(|d| forced_cut(&d.tokens, &d.timestamps, min_cut));
-            let (text, cut) = match (commit, decoded) {
-                (Some(c), _) => (Some(c.text), (c.cut_secs * sr) as usize),
-                (None, d) => (d.map(|d| d.text), window.len()),
+            let forced_samples = commit.as_ref().map(|c| (c.cut_secs * sr) as usize);
+            let (cut, next_context, advance) =
+                bounded_cut_step(window.len(), context, overlap, forced_samples);
+            let text = match (commit, decoded) {
+                (Some(c), _)
+                    if cut < window.len() || (c.cut_secs * sr) as usize >= window.len() =>
+                {
+                    Some(c.text)
+                }
+                (_, d) => d.map(|d| d.text),
             };
-            let cut = cut.max(context + 1).min(window.len());
             if let Some(text) = text {
                 pieces.push(Piece {
                     text,
@@ -396,8 +402,8 @@ impl SenseVoiceStreamingEngine {
                     end: pos + cut,
                 });
             }
-            context = overlap.min(cut);
-            pos += cut - context;
+            context = next_context;
+            pos += advance;
         }
     }
 
@@ -497,6 +503,22 @@ impl AsrEngine for SenseVoiceStreamingEngine {
 /// 2.4 seconds wait for 1/8 new audio, capped at twice the usual interval.
 pub(crate) fn revision_interval(previous: usize) -> usize {
     (previous / 8).clamp(PARTIAL_INTERVAL_SAMPLES, 2 * PARTIAL_INTERVAL_SAMPLES)
+}
+
+/// Advance strictly past `overlap` on every bounded decode window so long segments always finish.
+pub(crate) fn bounded_cut_step(
+    window_len: usize,
+    context: usize,
+    overlap: usize,
+    forced_cut_samples: Option<usize>,
+) -> (usize, usize, usize) {
+    let min_cut = context.max(overlap) + 1;
+    let cut = forced_cut_samples
+        .filter(|&c| c >= min_cut)
+        .unwrap_or(window_len)
+        .clamp(min_cut.min(window_len), window_len);
+    let next_context = overlap.min(cut);
+    (cut, next_context, cut - next_context)
 }
 
 fn power(samples: &[f32]) -> f32 {

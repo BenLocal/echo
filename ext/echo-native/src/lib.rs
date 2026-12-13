@@ -80,6 +80,17 @@ impl From<&AppConfig> for audio::mixer::MixSettings {
     }
 }
 
+struct DrainGuard<'a> {
+    draining: &'a Mutex<HashSet<String>>,
+    id: String,
+}
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        self.draining.lock().unwrap().remove(&self.id);
+    }
+}
+
 impl EchoRuntime {
     fn open(data_dir: PathBuf) -> anyhow::Result<Self> {
         asr::init_cloud_plugins().map_err(anyhow::Error::msg)?;
@@ -179,9 +190,11 @@ impl EchoRuntime {
             // Cloud connections are independent. Keep the old session protected
             // from deletion without holding the microphone lock during network I/O.
             self.draining.lock().unwrap().insert(id.to_owned());
-            let result = ctrl.stop_with_release(&self.db, &self.emitter, || drop(recording));
-            self.draining.lock().unwrap().remove(id);
-            result
+            let _guard = DrainGuard {
+                draining: &self.draining,
+                id: id.to_owned(),
+            };
+            ctrl.stop_with_release(&self.db, &self.emitter, || drop(recording))
         } else {
             ensure!(!self.draining.lock().unwrap().contains(id), "转写尚未完成");
             self.session(id)
@@ -211,6 +224,103 @@ impl EchoRuntime {
         let id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
         self.subscribers.lock().unwrap().insert(id, (topic, tx));
         id
+    }
+
+    fn init_dto(&self) -> anyhow::Result<InitResultDto> {
+        let config = self.config.lock().unwrap().clone();
+        preload_sensevoice(&self.data_dir, &config);
+        let devices = list_input_devices();
+        Ok(InitResultDto {
+            config,
+            storage: self.db.storage_stats(&self.data_dir)?,
+            system_audio_status: system_audio_status(&devices),
+            devices,
+            recovered_sessions: std::mem::take(&mut *self.recovered_sessions.lock().unwrap()),
+            optional_cloud_provider: optional_cloud_provider().map(str::to_owned),
+        })
+    }
+
+    fn save_config(&self, config: AppConfig) -> anyhow::Result<()> {
+        let mut recording = self.recording.lock().unwrap();
+        let mut current = self.config.lock().unwrap();
+        ensure!(
+            config.mic_volume <= 200 && config.system_volume <= 200,
+            "录音音量应在 0% 到 200% 之间"
+        );
+        let mix = audio::mixer::MixSettings::from(&config);
+        let mix_changed = mix != (&*current).into();
+        let mut change = recording
+            .as_mut()
+            .filter(|_| current.mic_noise_suppression != config.mic_noise_suppression);
+        let next = match change {
+            Some(ref mut active) => active.denoising.prepare(config.mic_noise_suppression)?,
+            None => None,
+        };
+        save_config(&self.data_dir, &config)?;
+        if current.asr_mode != config.asr_mode || current.local_model != config.local_model {
+            preload_sensevoice(&self.data_dir, &config);
+        }
+        *current = config;
+        if let Some(active) = change
+            && let Err(err) = active.set_mic_denoiser(next)
+        {
+            log::warn!("live denoiser update skipped: {err}");
+        }
+        if mix_changed
+            && let Some(active) = recording.as_ref()
+            && let Err(err) = active.set_mix(mix)
+        {
+            log::warn!("live mix update skipped: {err}");
+        }
+        Ok(())
+    }
+
+    fn start_audio_test(&self, mic_device: Option<String>) -> anyhow::Result<AudioTestStatusDto> {
+        let mut audio_test = self.audio_test.lock().unwrap();
+        audio_test.take();
+        let dev = mic_device
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.config.lock().unwrap().mic_device.clone());
+        let (ctrl, status) = AudioTestController::start(&dev, self.emitter.clone())?;
+        *audio_test = Some(ctrl);
+        Ok(status)
+    }
+
+    fn waveform(&self, session_id: &str, bins: Option<u32>) -> anyhow::Result<Vec<f64>> {
+        let count = bins.unwrap_or(audio::preview::BINS as u32).clamp(16, 512) as usize;
+        if let Some(sess) = self.db.get_session(session_id)? {
+            let path = self.data_dir.join(sess.audio_path);
+            if path.is_file() {
+                return self
+                    .player
+                    .archive_waveform(&path, count, Some((&self.db, session_id)));
+            }
+        }
+        Ok(vec![0.12; count])
+    }
+
+    fn play_segment(
+        &self,
+        session_id: String,
+        start_ms: i64,
+        rate: Option<f64>,
+        request_id: Option<i64>,
+    ) -> anyhow::Result<()> {
+        let sess = self.session(&session_id)?;
+        let audio_path = self.data_dir.join(sess.audio_path);
+        ensure!(
+            audio_path.is_file(),
+            "音频文件不存在: {}",
+            audio_path.display()
+        );
+        self.player.play_with_request(
+            session_id,
+            audio_path,
+            start_ms,
+            sess.duration_ms,
+            rate.unwrap_or(1.0),
+            request_id,
+        )
     }
 
     fn unsubscribe(&self, id: u64) {
@@ -245,107 +355,56 @@ pub struct EchoNative;
 
 #[module]
 impl EchoNative {
-    /// Initializes the native runtime, recovers any interrupted recordings, and returns config & device state.
+    /// Initializes runtime state and returns startup metadata and config.
     pub async fn init() -> Result<InitResultDto, String> {
-        with_runtime(move |rt| {
-            let config = rt.config.lock().unwrap().clone();
-            preload_sensevoice(&rt.data_dir, &config);
-            let storage = rt.db.storage_stats(&rt.data_dir)?;
-            let devices = list_input_devices();
-            Ok(InitResultDto {
-                config,
-                storage,
-                system_audio_status: system_audio_status(&devices),
-                devices,
-                recovered_sessions: std::mem::take(&mut *rt.recovered_sessions.lock().unwrap()),
-                optional_cloud_provider: optional_cloud_provider().map(str::to_owned),
-            })
-        })
-        .await
+        with_runtime(|rt| rt.init_dto()).await
     }
 
-    /// Reads the current persisted user configuration.
+    /// Returns the active application configuration.
     pub async fn get_config() -> Result<AppConfig, String> {
-        with_runtime(move |rt| Ok(rt.config.lock().unwrap().clone())).await
+        with_runtime(|rt| Ok(rt.config.lock().unwrap().clone())).await
     }
 
-    /// Persists updated user configuration atomically to `config.json`.
+    /// Persists updated application configuration and pushes live mixer/denoiser changes.
     pub async fn save_config(config: AppConfig) -> Result<(), String> {
-        with_runtime(move |rt| {
-            let mut recording = rt.recording.lock().unwrap();
-            let mut current = rt.config.lock().unwrap();
-            ensure!(
-                config.mic_volume <= 200 && config.system_volume <= 200,
-                "录音音量应在 0% 到 200% 之间"
-            );
-            let mix = audio::mixer::MixSettings::from(&config);
-            let mix_changed = mix != (&*current).into();
-            let mut change = recording
-                .as_mut()
-                .filter(|_| current.mic_noise_suppression != config.mic_noise_suppression);
-            let next = match change {
-                Some(ref mut active) => active.denoising.prepare(config.mic_noise_suppression)?,
-                None => None,
-            };
-            save_config(&rt.data_dir, &config)?;
-            if current.asr_mode != config.asr_mode || current.local_model != config.local_model {
-                preload_sensevoice(&rt.data_dir, &config);
-            }
-            *current = config;
-            if let Some(active) = change {
-                active.set_mic_denoiser(next)?;
-            }
-            if mix_changed && let Some(active) = recording.as_ref() {
-                active.set_mix(mix)?;
-            }
-            Ok(())
-        })
-        .await
+        with_runtime(move |rt| rt.save_config(config)).await
     }
 
-    /// Lists available audio input devices reported by `cpal`.
+    /// Lists available audio input devices.
     pub async fn list_audio_devices() -> Result<Vec<AudioDeviceDto>, String> {
         blocking(|| Ok(list_input_devices()))
             .await
             .map_err(|e| e.to_string())?
     }
 
-    /// Starts a live microphone input meter test without writing any files or DB records.
+    /// Starts the microphone input test meter.
     pub async fn start_audio_test(
         mic_device: Option<String>,
     ) -> Result<AudioTestStatusDto, String> {
-        with_runtime(move |rt| {
-            let mut audio_test = rt.audio_test.lock().unwrap();
-            audio_test.take();
-            let dev = mic_device
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| rt.config.lock().unwrap().mic_device.clone());
-            let (ctrl, status) = AudioTestController::start(&dev, rt.emitter.clone())?;
-            *audio_test = Some(ctrl);
-            Ok(status)
-        })
-        .await
+        with_runtime(move |rt| rt.start_audio_test(mic_device)).await
     }
 
-    /// Stops any running audio input meter test.
+    /// Stops any active microphone test meter.
     pub async fn stop_audio_test() -> Result<(), String> {
-        with_runtime(move |rt| {
+        with_runtime(|rt| {
             rt.audio_test.lock().unwrap().take();
             Ok(())
         })
         .await
     }
 
-    /// Starts a new audio recording and live ASR session.
+    /// Starts a new recording session with the requested mode and title.
     pub async fn start_session(request: StartSessionRequest) -> Result<SessionSummary, String> {
         with_runtime(move |rt| rt.start(request)).await
     }
 
-    /// Returns the engine selected by the active recording, including any local fallback.
+    /// Returns the active ASR engine name for a currently recording session.
     pub async fn get_recording_asr_engine(session_id: String) -> Result<Option<String>, String> {
         with_runtime(move |rt| {
-            let guard = rt.recording.lock().unwrap();
-            Ok(guard
+            Ok(rt
+                .recording
+                .lock()
+                .unwrap()
                 .as_ref()
                 .filter(|r| r.session_id == session_id)
                 .map(|r| r.asr_engine.clone()))
@@ -363,22 +422,22 @@ impl EchoNative {
         with_runtime(move |rt| rt.pause_recording(&session_id, false)).await
     }
 
-    /// Stops recording, seals the session audio file, and returns the completed summary.
+    /// Stops a recording session, finalizes audio and ASR tail, and updates storage.
     pub async fn stop_session(session_id: String) -> Result<SessionSummary, String> {
         with_runtime(move |rt| rt.stop(&session_id)).await
     }
 
-    /// Toggles the bookmark status of `segment_id` and returns the new bookmark boolean.
+    /// Toggles the bookmark state on a transcript segment.
     pub async fn toggle_bookmark(segment_id: i64) -> Result<bool, String> {
         with_runtime(move |rt| rt.db.toggle_bookmark(segment_id)).await
     }
 
-    /// Marks the most recent finalized segment in `session_id` as bookmarked.
+    /// Bookmarks the latest transcript segment in a session.
     pub async fn bookmark_latest(session_id: String) -> Result<Option<i64>, String> {
         with_runtime(move |rt| rt.db.bookmark_latest(&session_id)).await
     }
 
-    /// Lists recorded sessions ordered newest-first, optionally filtered by `query`.
+    /// Lists recorded sessions matching an optional search query and page window.
     pub async fn list_sessions(
         query: Option<String>,
         limit: Option<u32>,
@@ -391,32 +450,32 @@ impl EchoNative {
         .await
     }
 
-    /// Renames a session title in SQLite.
+    /// Renames an existing session.
     pub async fn rename_session(session_id: String, title: String) -> Result<bool, String> {
         with_runtime(move |rt| rt.db.rename_session(&session_id, &title)).await
     }
 
-    /// Deletes a single transcript segment and its FTS5 index row.
+    /// Deletes a single transcript segment by ID.
     pub async fn delete_segment(segment_id: i64) -> Result<bool, String> {
         with_runtime(move |rt| Ok(rt.db.delete_segment(segment_id)?.is_some())).await
     }
 
-    /// Deletes a session, its transcript segments, and its local audio file.
+    /// Deletes a session and its stored audio when idle and not draining.
     pub async fn delete_session(session_id: String) -> Result<bool, String> {
         with_runtime(move |rt| rt.delete(&session_id)).await
     }
 
-    /// Loads all persisted transcript segments for `session_id`.
+    /// Returns all transcript segments for a session.
     pub async fn get_session_segments(session_id: String) -> Result<Vec<SegmentDto>, String> {
         with_runtime(move |rt| rt.db.get_session_segments(&session_id)).await
     }
 
-    /// Reads the first search page and its transcript hits together.
+    /// Searches sessions and matching snippets for the archive page.
     pub async fn search_archive(query: String) -> Result<ArchivePage, String> {
         with_runtime(move |rt| rt.db.search_archive(&query)).await
     }
 
-    /// Executes full-text FTS5 trigram search across transcript segments.
+    /// Searches transcript segments optionally scoped to one session.
     pub async fn search_segments(
         query: String,
         session_id: Option<String>,
@@ -424,53 +483,24 @@ impl EchoNative {
         with_runtime(move |rt| rt.db.search_segments(&query, session_id.as_deref())).await
     }
 
-    /// Decodes normalized waveform bars `[0.08..0.96]` from the session's audio file via `symphonia`.
+    /// Returns normalized waveform peak bins for a session's audio file.
     pub async fn get_waveform(session_id: String, bins: Option<u32>) -> Result<Vec<f64>, String> {
-        with_runtime(move |rt| {
-            let count = (bins.unwrap_or(audio::preview::BINS as u32).clamp(16, 512)) as usize;
-            if let Some(sess) = rt.db.get_session(&session_id)? {
-                let path = rt.data_dir.join(sess.audio_path);
-                if path.is_file() {
-                    return rt
-                        .player
-                        .archive_waveform(&path, count, Some((&rt.db, &session_id)));
-                }
-            }
-            Ok(vec![0.12; count])
-        })
-        .await
+        with_runtime(move |rt| rt.waveform(&session_id, bins)).await
     }
 
-    /// Seeks to `start_ms` in `session_id`'s audio file via `symphonia` and begins playback via `cpal`.
+    /// Starts or seeks session audio playback from the given timestamp and speed.
     pub async fn play_segment(
         session_id: String,
         start_ms: i64,
         rate: Option<f64>,
         request_id: Option<i64>,
     ) -> Result<(), String> {
-        with_runtime(move |rt| {
-            let sess = rt.session(&session_id)?;
-            let audio_path = rt.data_dir.join(sess.audio_path);
-            ensure!(
-                audio_path.is_file(),
-                "音频文件不存在: {}",
-                audio_path.display()
-            );
-            rt.player.play_with_request(
-                session_id,
-                audio_path,
-                start_ms,
-                sess.duration_ms,
-                rate.unwrap_or(1.0),
-                request_id,
-            )
-        })
-        .await
+        with_runtime(move |rt| rt.play_segment(session_id, start_ms, rate, request_id)).await
     }
 
-    /// Pauses current audio playback.
+    /// Pauses audio playback.
     pub async fn pause_playback() -> Result<(), String> {
-        with_runtime(move |rt| {
+        with_runtime(|rt| {
             rt.player.pause();
             Ok(())
         })
@@ -479,19 +509,19 @@ impl EchoNative {
 
     /// Resumes paused audio playback.
     pub async fn resume_playback() -> Result<(), String> {
-        with_runtime(move |rt| {
+        with_runtime(|rt| {
             rt.player.resume();
             Ok(())
         })
         .await
     }
 
-    /// Seeks active playback to `position_ms`.
+    /// Seeks active audio playback to a position in milliseconds.
     pub async fn seek_playback(position_ms: i64) -> Result<(), String> {
         with_runtime(move |rt| rt.player.seek(position_ms)).await
     }
 
-    /// Sets playback speed multiplier (`0.75..2.0`).
+    /// Updates audio playback speed multiplier.
     pub async fn set_playback_rate(rate: f64) -> Result<(), String> {
         with_runtime(move |rt| {
             rt.player.set_rate(rate);
@@ -500,7 +530,7 @@ impl EchoNative {
         .await
     }
 
-    /// Sets playback output volume (`0.0..=1.5`).
+    /// Updates audio playback output volume.
     pub async fn set_playback_volume(volume: f64) -> Result<(), String> {
         with_runtime(move |rt| {
             rt.player.set_volume(volume);
@@ -509,7 +539,7 @@ impl EchoNative {
         .await
     }
 
-    /// Renders export preview text and stats for `format` (`"md"`, `"srt"`, or `"txt"`).
+    /// Renders a formatted transcript export preview in memory.
     pub async fn preview_export(
         session_id: String,
         format: String,
@@ -524,7 +554,7 @@ impl EchoNative {
         .await
     }
 
-    /// Exports `session_id` in `format` (`"md"`, `"srt"`, or `"txt"`) to `target_path`.
+    /// Exports a formatted transcript to the specified file path.
     pub async fn export_session(
         session_id: String,
         format: String,
@@ -541,7 +571,7 @@ impl EchoNative {
         .await
     }
 
-    /// Opens the system Save dialog and exports `session_id` in `format`, returning the chosen path or `null` if cancelled.
+    /// Prompts for a save location and exports a session transcript there.
     pub async fn export_session_dialog(
         session_id: String,
         format: String,
@@ -570,22 +600,22 @@ impl EchoNative {
         Ok(Some(path))
     }
 
-    /// Computes disk usage across audio recordings, SQLite WAL database, and local models.
+    /// Computes database and recording disk usage statistics.
     pub async fn get_storage_stats() -> Result<StorageStatsDto, String> {
-        with_runtime(move |rt| rt.db.storage_stats(&rt.data_dir)).await
+        with_runtime(|rt| rt.db.storage_stats(&rt.data_dir)).await
     }
 
-    /// Rebuilds the SQLite FTS5 trigram full-text index.
+    /// Rebuilds the full-text search index across all stored segments.
     pub async fn rebuild_fts_index() -> Result<(), String> {
-        with_runtime(move |rt| rt.db.rebuild_fts_index()).await
+        with_runtime(|rt| rt.db.rebuild_fts_index()).await
     }
 
-    /// Opens the Echo local data directory in the system file manager (Finder / Files).
+    /// Opens the Echo data directory in the OS file browser.
     pub async fn open_data_dir() -> Result<(), String> {
         reveal_path(with_runtime(|rt| Ok(rt.data_dir.clone())).await?).await
     }
 
-    /// Tests WebSocket TLS/handshake connectivity for the given cloud ASR provider and endpoint.
+    /// Tests cloud ASR provider credentials and endpoint reachability.
     pub async fn test_cloud_connection(
         provider: String,
         endpoint: String,
@@ -605,16 +635,16 @@ impl EchoNative {
         .map_err(|e| e.to_string())?
     }
 
-    /// Returns local offline ASR model statuses under `<app_data_dir>/models/`.
+    /// Lists available local ASR models and their download/install status.
     pub async fn list_local_models() -> Result<Vec<LocalModelDto>, String> {
-        with_runtime(move |rt| {
+        with_runtime(|rt| {
             let active = rt.config.lock().unwrap().local_model.clone();
             Ok(list_local_models(&rt.data_dir, &active))
         })
         .await
     }
 
-    /// Subscribes to native background events (`"audio_level"`, `"transcript_interim"`, `"transcript_final"`, `"session_state"`, `"playback_progress"`).
+    /// Subscribes a frontend listener callback to native runtime events.
     pub fn on(
         event: String,
         #[args(payload)] listener: Callback<String>,
@@ -625,16 +655,12 @@ impl EchoNative {
         };
         let (tx, rx) = async_channel::unbounded::<String>();
         let sub_id = rt.subscribe(event, tx);
-
         spawn(async move {
             while let Ok(payload) = rx.recv().await {
                 listener.post(payload);
             }
         });
-
-        Stop::new(move || {
-            rt.unsubscribe(sub_id);
-        })
+        Stop::new(move || rt.unsubscribe(sub_id))
     }
 }
 

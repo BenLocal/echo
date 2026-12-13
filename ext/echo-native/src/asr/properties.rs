@@ -196,3 +196,57 @@ fn preload_and_recording_share_one_build_and_retry_failed_loads() {
         assert!(Arc::ptr_eq(&recording, &preload.join().unwrap()));
     });
 }
+
+proptest! {
+    #[test]
+    fn bounded_cut_step_strictly_advances_and_terminates(
+        window_len in 2usize..=260_000,
+        context_raw in 0usize..=20_000,
+        overlap_raw in 0usize..=16_000,
+        forced in prop::option::of(0usize..=260_000),
+    ) {
+        let overlap = overlap_raw % (window_len - 1);
+        let context = context_raw % window_len;
+        let (cut, next_context, advance) =
+            super::sensevoice::bounded_cut_step(window_len, context, overlap, forced);
+        prop_assert!(cut > context && cut <= window_len);
+        prop_assert!(advance >= 1 && advance == cut - next_context);
+        prop_assert!(next_context <= overlap && next_context <= cut);
+
+        // Simulate draining a longer stream with repeated worst-case forced cuts.
+        let total = window_len + 40_000;
+        let mut pos = 0usize;
+        let mut ctx = 0usize;
+        let mut steps = 0usize;
+        while total - pos > window_len {
+            let forced_cut = forced.map(|f| f % (window_len + 1));
+            let (_, next_ctx, adv) =
+                super::sensevoice::bounded_cut_step(window_len, ctx, overlap, forced_cut);
+            prop_assert!(adv >= 1);
+            pos += adv;
+            ctx = next_ctx;
+            steps += 1;
+            prop_assert!(steps <= total);
+        }
+    }
+
+    #[test]
+    fn onset_lead_never_crosses_committed_watermark(
+        committed_until in 0u64..=1_000_000,
+        buf_start in 0u64..=1_000_000,
+        seg_start_delta in 0u64..=100_000,
+        samples_len in 0usize..=50_000,
+    ) {
+        let seg_start = buf_start.saturating_add(seg_start_delta);
+        let skip = (committed_until.saturating_sub(seg_start) as usize).min(samples_len);
+        let onset = seg_start.saturating_sub(buf_start) as usize;
+        let lead = onset.min(seg_start.saturating_sub(committed_until) as usize);
+        prop_assert!(lead <= onset);
+        if seg_start >= committed_until {
+            prop_assert_eq!(skip, 0);
+            prop_assert!(seg_start - lead as u64 >= committed_until);
+        } else {
+            prop_assert_eq!(lead, 0);
+        }
+    }
+}

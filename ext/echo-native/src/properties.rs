@@ -328,3 +328,194 @@ fn cloud_tail_does_not_hold_the_microphone_or_delay_audio_publication() {
         assert!(rt.delete(&id).unwrap());
     });
 }
+
+#[test]
+fn drain_guard_clears_draining_set_on_unwind() {
+    let tmp = TempDir::new().unwrap();
+    let rt = EchoRuntime::open(tmp.path().to_owned()).unwrap();
+    rt.draining.lock().unwrap().insert("s-panic".into());
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = DrainGuard {
+            draining: &rt.draining,
+            id: "s-panic".into(),
+        };
+        panic!("simulated stop unwind");
+    }));
+    assert!(res.is_err());
+    assert!(!rt.draining.lock().unwrap().contains("s-panic"));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    #[test]
+    fn concurrent_cloud_drains_isolate_late_finals_and_protect_deletion(
+        n_drain in 1usize..=3,
+        next_is_cloud in any::<bool>(),
+        reverse_release in any::<bool>(),
+        ops in prop::collection::vec(0..3u8, 2..6),
+    ) {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use tungstenite::Message;
+
+        let tmp = TempDir::new().unwrap();
+        let mut rt = EchoRuntime::open(tmp.path().to_owned()).unwrap();
+        let (notify, saved) = mpsc::channel();
+        rt.emitter = Arc::new(move |event| {
+            if event.topic == "session_state" && event.json.contains("audio_saved") {
+                let _ = notify.send(event.json);
+            }
+        });
+        let timeout = Duration::from_secs(5);
+        let spawn_peer = |tag: usize| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("ws://{}", server.local_addr().unwrap());
+            let (audio_tx, audio_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let peer = std::thread::spawn(move || {
+                let (stream, _) = server.accept().unwrap();
+                stream.set_read_timeout(Some(timeout)).unwrap();
+                let mut socket = tungstenite::accept(stream).unwrap();
+                let mut sent_audio = false;
+                loop {
+                    match socket.read().unwrap() {
+                        Message::Binary(chunk) => {
+                            if !sent_audio && !chunk.is_empty() {
+                                sent_audio = true;
+                                audio_tx.send(()).unwrap();
+                            }
+                        }
+                        Message::Text(v) if v.contains("CloseStream") => break,
+                        other => panic!("unexpected {other:?}"),
+                    }
+                }
+                release_rx.recv_timeout(timeout).unwrap();
+                socket
+                    .send(Message::Text(
+                        format!(
+                            r#"{{"channel":{{"alternatives":[{{"transcript":"late final {tag}"}}]}},"is_final":true}}"#
+                        )
+                        .into(),
+                    ))
+                    .unwrap();
+                let _ = socket.close(None);
+            });
+            (url, audio_rx, release_tx, peer)
+        };
+
+        let base_local = || StartSessionRequest {
+            simulate_input: Some(true),
+            asr_mode: Some("local".into()),
+            ..Default::default()
+        };
+
+        let mut ids = Vec::with_capacity(n_drain);
+        let mut releases = Vec::with_capacity(n_drain);
+        let mut peers = Vec::with_capacity(n_drain);
+
+        std::thread::scope(|scope| {
+            let mut stops = Vec::with_capacity(n_drain);
+            for i in 0..n_drain {
+                let (url, audio_rx, release_tx, peer) = spawn_peer(i);
+                let id = rt
+                    .start(StartSessionRequest {
+                        asr_mode: Some("cloud".into()),
+                        cloud_provider: Some("Deepgram WS".into()),
+                        cloud_endpoint: Some(url),
+                        ..base_local()
+                    })
+                    .unwrap()
+                    .id;
+                audio_rx.recv_timeout(timeout).unwrap();
+                let rt_ref = &rt;
+                let id_ref = id.clone();
+                let stop = scope.spawn(move || rt_ref.stop(&id_ref));
+                loop {
+                    let msg = saved.recv_timeout(timeout).unwrap();
+                    let event: serde_json::Value = serde_json::from_str(&msg).unwrap();
+                    if event["sessionId"] == id {
+                        break;
+                    }
+                }
+                ids.push(id);
+                releases.push(release_tx);
+                peers.push(peer);
+                stops.push(stop);
+            }
+
+            let next_peer = if next_is_cloud {
+                Some(spawn_peer(99))
+            } else {
+                None
+            };
+            let next_req = match &next_peer {
+                Some((url, ..)) => StartSessionRequest {
+                    asr_mode: Some("cloud".into()),
+                    cloud_provider: Some("Deepgram WS".into()),
+                    cloud_endpoint: Some(url.clone()),
+                    ..base_local()
+                },
+                None => base_local(),
+            };
+            let next = rt.start(next_req).unwrap();
+
+            for (idx, op) in ops.into_iter().enumerate() {
+                let target = &ids[idx % n_drain];
+                match op {
+                    0 => prop_assert!(rt.delete(target).is_err()),
+                    1 => prop_assert!(rt.stop(target).is_err()),
+                    _ => prop_assert!(rt.delete(&next.id).is_err()),
+                }
+                prop_assert!(!stops[idx % n_drain].is_finished());
+            }
+
+            let order: Vec<usize> = if reverse_release {
+                (0..n_drain).rev().collect()
+            } else {
+                (0..n_drain).collect()
+            };
+            for i in order {
+                releases[i].send(()).unwrap();
+            }
+            for (i, stop) in stops.into_iter().enumerate() {
+                let summary = stop.join().unwrap().unwrap();
+                prop_assert_eq!(summary.id, ids[i].clone());
+                prop_assert_eq!(summary.status, "completed");
+            }
+            for peer in peers {
+                peer.join().unwrap();
+            }
+
+            if let Some((_, audio_rx, release_tx, peer)) = next_peer {
+                audio_rx.recv_timeout(timeout).unwrap();
+                release_tx.send(()).unwrap();
+                prop_assert_eq!(rt.stop(&next.id).unwrap().status, "completed");
+                peer.join().unwrap();
+            } else {
+                prop_assert_eq!(rt.stop(&next.id).unwrap().status, "completed");
+            }
+
+            prop_assert!(rt.draining.lock().unwrap().is_empty());
+
+            let count_tag = |session_id: &str, tag: usize| {
+                let needle = format!("late final {tag}");
+                rt.db
+                    .get_session_segments(session_id)
+                    .unwrap()
+                    .iter()
+                    .filter(|row| row.text == needle)
+                    .count()
+            };
+            for (i, id) in ids.iter().enumerate() {
+                for j in 0..n_drain {
+                    prop_assert_eq!(count_tag(id, j), usize::from(i == j));
+                }
+                prop_assert_eq!(count_tag(&next.id, i), 0);
+                prop_assert!(rt.delete(id).unwrap());
+            }
+            prop_assert!(rt.delete(&next.id).unwrap());
+            Ok(())
+        })?;
+    }
+}

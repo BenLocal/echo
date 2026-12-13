@@ -56,14 +56,19 @@ struct Limiter {
 
 impl Limiter {
     fn push(&mut self, next: &[f32], out: &mut Vec<f32>) {
-        let peak = next.iter().fold(0.0_f32, |p, v| p.max(v.abs()));
+        let peak = next.iter().fold(
+            0.0_f32,
+            |p, v| if v.is_finite() { p.max(v.abs()) } else { p },
+        );
         let ceiling = 0.94 / peak.max(0.94);
         let end = (self.gain + (1.0 - self.gain) / 75.0)
             .min(self.ceiling)
             .min(ceiling);
-        for (i, s) in self.pending[..self.len].iter().enumerate() {
-            let t = (i + 1) as f32 / self.len as f32;
-            out.push(s * (self.gain + (end - self.gain) * t));
+        if self.len > 0 {
+            let step = (end - self.gain) / self.len as f32;
+            for (i, s) in self.pending[..self.len].iter().enumerate() {
+                out.push(s * (self.gain + step * (i + 1) as f32));
+            }
         }
         self.pending[..next.len()].copy_from_slice(next);
         self.len = next.len();
@@ -82,7 +87,7 @@ struct Level {
 impl Level {
     fn target(&mut self, samples: &[f32], gain: f32, max: f32) -> f32 {
         let power = samples.iter().map(|v| v * v).sum::<f32>() / FRAME as f32;
-        if power < 1e-5 {
+        if !power.is_finite() || power < 1e-5 {
             return gain;
         } // Freeze below -50 dBFS.
         self.power = if self.power == 0.0 {
@@ -143,7 +148,7 @@ impl Mixer {
         let mut out = Vec::with_capacity(self.used + mic.len());
         let mut render = system.into_iter();
         for &sample in mic {
-            self.mic[self.used] = sample;
+            self.mic[self.used] = if sample.is_finite() { sample } else { 0.0 };
             self.system[self.used] = f32::from(render.next().unwrap_or(0)) / PCM;
             self.used += 1;
             if self.used == FRAME {
@@ -179,13 +184,13 @@ impl Mixer {
             voice = self.mic;
         }
         // Ramp changes over one frame and leave the full sum for the limiter.
-        for (i, sample) in voice.iter_mut().enumerate() {
-            let t = (i + 1) as f32 / FRAME as f32;
-            let gain = |n: usize| {
-                let start = self.gains[n] * self.automatic[n];
-                start + (self.target[n] * automatic[n] - start) * t
-            };
-            *sample = *sample * gain(0) + self.system[i] * gain(1);
+        let g0 = self.gains[0] * self.automatic[0];
+        let g1 = self.gains[1] * self.automatic[1];
+        let dg0 = (self.target[0] * automatic[0] - g0) / FRAME as f32;
+        let dg1 = (self.target[1] * automatic[1] - g1) / FRAME as f32;
+        for (i, (sample, &sys)) in voice.iter_mut().zip(&self.system).enumerate() {
+            let k = (i + 1) as f32;
+            *sample = *sample * (g0 + dg0 * k) + sys * (g1 + dg1 * k);
         }
         self.gains = self.target;
         self.automatic = automatic;
@@ -340,6 +345,127 @@ mod tests {
                 db(rms(&samples) * system),
                 db(rms(&right))
             );
+        }
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn chunking_and_backlog_invariants(
+            pairs in prop::collection::vec((-2.0f32..=2.0, any::<i16>()), 0..=1000),
+            cuts in prop::collection::vec(1usize..=320, 1..=20),
+            auto_gain in any::<bool>(),
+            mic_gain in 0u16..=300,
+            sys_gain in 0u16..=300,
+        ) {
+            let settings = MixSettings {
+                auto_gain,
+                mic: mic_gain,
+                system: sys_gain,
+            };
+            let mic: Vec<f32> = pairs.iter().map(|p| p.0).collect();
+            let sys: Vec<i16> = pairs.iter().map(|p| p.1).collect();
+
+            let mut whole = Mixer::new(settings);
+            let mut expected = whole.process(&mic, sys.iter().copied());
+            expected.extend(whole.flush());
+            prop_assert!(whole.flush().is_empty());
+            prop_assert_eq!(expected.len(), mic.len());
+
+            let mut chunked = Mixer::new(settings);
+            let mut actual = Vec::with_capacity(mic.len());
+            let mut pos = 0;
+            for &c in cuts.iter().cycle() {
+                if pos >= mic.len() {
+                    break;
+                }
+                let end = (pos + c).min(mic.len());
+                actual.extend(chunked.process(&mic[pos..end], sys[pos..end].iter().copied()));
+                let backlog = end - actual.len();
+                prop_assert!(backlog < FRAME + LOOKAHEAD);
+                pos = end;
+            }
+            actual.extend(chunked.flush());
+            prop_assert!(chunked.flush().is_empty());
+            prop_assert_eq!(actual.len(), expected.len());
+            prop_assert_eq!(
+                actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+        }
+
+        #[test]
+        fn non_finite_inputs_and_midstream_reconfigs_stay_bounded(
+            steps in prop::collection::vec((
+                prop::collection::vec(
+                    prop::sample::select(vec![
+                        0.0f32, 0.5, -0.5, 2.0, -2.0, 1e6, -1e6,
+                        f32::NAN, f32::INFINITY, f32::NEG_INFINITY,
+                    ]),
+                    0..=200,
+                ),
+                prop::collection::vec(any::<i16>(), 0..=200),
+                any::<bool>(),
+                0u16..=400,
+                0u16..=400,
+            ), 1..=8),
+        ) {
+            let mut mixer = Mixer::new(UNITY);
+            let mut total = 0usize;
+            let mut out = Vec::new();
+            for (mic, sys, auto_gain, mic_gain, sys_gain) in steps {
+                mixer.configure(MixSettings {
+                    auto_gain,
+                    mic: mic_gain,
+                    system: sys_gain,
+                });
+                total += mic.len();
+                out.extend(mixer.process(&mic, sys));
+            }
+            out.extend(mixer.flush());
+            prop_assert_eq!(out.len(), total);
+            prop_assert!(mixer.flush().is_empty());
+            for y in out {
+                prop_assert!(y.is_finite());
+                prop_assert!(y.abs() <= 0.94 + 1e-5, "exceeded limiter ceiling: {y}");
+            }
+        }
+
+        #[test]
+        fn mute_and_system_zero_isolation(
+            mic in prop::collection::vec(-1.0f32..=1.0, 320..=800),
+            sys_a in prop::collection::vec(any::<i16>(), 320..=800),
+            sys_b in prop::collection::vec(any::<i16>(), 320..=800),
+            auto_gain in any::<bool>(),
+            mic_gain in 0u16..=200,
+        ) {
+            let mut ma = Mixer::new(MixSettings {
+                auto_gain,
+                mic: mic_gain,
+                system: 0,
+            });
+            let mut mb = Mixer::new(MixSettings {
+                auto_gain,
+                mic: mic_gain,
+                system: 0,
+            });
+            let mut oa = ma.process(&mic, sys_a.iter().copied());
+            oa.extend(ma.flush());
+            let mut ob = mb.process(&mic, sys_b.iter().copied());
+            ob.extend(mb.flush());
+            prop_assert_eq!(oa, ob);
+
+            let mut muted = Mixer::new(MixSettings {
+                auto_gain,
+                mic: 0,
+                system: 0,
+            });
+            let mut om = muted.process(&mic, sys_a);
+            om.extend(muted.flush());
+            for &y in &om[FRAME..] {
+                prop_assert_eq!(y, 0.0);
+            }
         }
     }
 }
