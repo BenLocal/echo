@@ -5,7 +5,7 @@ import { Button, Popover, Tooltip } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { SvgIcon, type IconName } from "../components/Icons";
 import * as app from "../store/app";
-import { HUD_FONT_SIZES } from "../store/theme";
+import { CaptionText, captionLineHeight } from "../components/CaptionText";
 
 const { colors } = app;
 
@@ -39,8 +39,6 @@ export function CaptionHudContent() {
   const isRec = () => app.recState() === "recording";
   const isPaused = () => app.recState() === "paused";
   const isActive = () => isRec() || isPaused();
-  const fontSize = () => HUD_FONT_SIZES[app.hudSize()];
-  const lineHeight = () => fontSize() * 1.45;
   const windowSize = () => Window.get(HUD_WINDOW_ID)?.state()?.contentBounds.size ?? HUD_DEFAULT_SIZE;
   const statusHint = () =>
     app.saving() ? "保存中"
@@ -54,7 +52,7 @@ export function CaptionHudContent() {
   const scroll = signal<ScrollRef | null>(null);
   const viewport = signal({ width: 0, height: 0 });
   const textHeight = signal(0);
-  const halfPage = () => Math.max(1, Math.floor(viewport().height / lineHeight() / 2)) * lineHeight();
+  const halfPage = () => Math.max(1, Math.floor(viewport().height / captionLineHeight() / 2)) * captionLineHeight();
   let scrollTop = 0, previousPage = "", previousScroll: ScrollRef | null = null;
 
   effect(() => {
@@ -116,11 +114,7 @@ export function CaptionHudContent() {
 
       <View class="flex-1 px-3.5 py-[9px]">
         <Scroll testID="hud-caption-scroll" ref={(node) => scroll.set(node)} onLayout={({ bounds }) => viewport.set(bounds.size)} class="flex-1 min-h-0" bounces={false}>
-          <Text testID="hud-caption-text" onLayout={({ bounds }) => textHeight.set(bounds.size.height)} class="shrink-0" style={{ fontSize: fontSize(), lineHeight: lineHeight(), color: app.effectiveFinalColor(), userSelect: "text" }}>
-            {captions().final}
-            {captions().final && captions().pending ? " " : ""}
-            <Text style={{ color: app.effectivePendingColor() }}>{captions().pending}</Text>
-          </Text>
+          <CaptionText testID="hud-caption-text" captions={captions} onHeight={(height) => textHeight.set(height)} />
           <View class="shrink-0" style={{ height: halfPage() }} />
         </Scroll>
       </View>

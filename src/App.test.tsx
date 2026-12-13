@@ -140,6 +140,32 @@ describe("Echo desktop application", () => {
     await app.waitUntil(() => !app.shows("id:settings-view"));
   });
 
+  test("caption preview follows HUD size and background with inline pending text", async () => {
+    const app = await open("./App.tsx", { platform: "macos", width: 1120, height: 740 });
+    await app.waitFor("id:top-hud-toggle-btn");
+    await app.press("id:top-hud-toggle-btn");
+    await app.waitFor("id:caption-hud");
+    await app.press("id:open-settings-btn");
+    await app.waitFor("id:caption-preview-text");
+    expect(app.texts().some((text) => text.includes("上一句字幕效果。 这是正在流式识别"))).toBe(true);
+    for (const choice of ["暗黑", "实色", "浅色", "半透明"]) {
+      await app.press(choice);
+      const background = app.viewStyle("id:caption-hud")?.backgroundColor;
+      expect(background).toBeTruthy();
+      expect(app.viewStyle("id:caption-preview")?.backgroundColor).toEqual(background);
+    }
+    let height = 0;
+    for (const size of ["S", "M", "L"]) {
+      await app.press(size);
+      const preview = app.layout("id:caption-preview-text")!;
+      expect(preview.hidden || preview.clipped).toBe(false);
+      expect(preview.height).toBeGreaterThan(height);
+      height = preview.height;
+    }
+    await app.press("M");
+    await app.press("id:hud-hide-btn");
+  });
+
   test("missing model downloads independently of selection and supports retry", async () => {
     const before = (await EchoNative.getConfig()).localModel;
     const models = (await EchoNative.listLocalModels()).map((m) => ({ ...m, downloaded: false }));
@@ -379,6 +405,9 @@ describe("Echo desktop application", () => {
   }, 30000);
 
   test("manages floating caption HUD controls and keeps running in tray on main window close", async () => {
+    await EchoNative.saveConfig({
+      ...await EchoNative.getConfig(), theme: "dark", hudSolid: false, hudTranslucentOpacity: null,
+    });
     const app = await open("./App.tsx", {
       platform: "macos",
       width: 1120,

@@ -5,7 +5,8 @@ import { Button, Input, Switch } from "nsh/base";
 import { EchoNative, type AppConfig, type AudioDeviceDto, type LocalModelDto } from "echo-native";
 import { SvgIcon, type IconName } from "../components/Icons";
 import * as app from "../store/app";
-import { FINAL_COLOR_SWATCHES, HUD_FONT_SIZES, PENDING_COLOR_SWATCHES } from "../store/theme";
+import { CaptionText } from "../components/CaptionText";
+import { FINAL_COLOR_SWATCHES, PENDING_COLOR_SWATCHES } from "../store/theme";
 
 const { colors } = app;
 
@@ -165,6 +166,11 @@ const CAPTION_COLORS = [
   ["待确定字幕颜色", "正在识别中的实时句子高亮色", PENDING_COLOR_SWATCHES, app.effectivePendingColor, "pending-color-input", "pendingCaptionColor"],
 ] as const;
 
+const previewCaptions = {
+  final: "这是已经确认识别完成的上一句字幕效果。",
+  pending: "这是正在流式识别中的待确定句子…",
+};
+
 function GeneralPane() {
   return (
     <View class="gap-5.5">
@@ -178,17 +184,9 @@ function GeneralPane() {
         ))}
       </View>
 
-      {/* Live Caption Preview */}
-      <View class="p-3.5 rounded-[8px] border border-border gap-1.5" style={{ backgroundColor: app.hudBackgroundColor() }}>
+      <View testID="caption-preview" class="p-3.5 rounded-[11px] border border-border gap-1.5" style={{ backgroundColor: app.hudBackgroundColor() }}>
         <Text class="font-mono text-[10.5px] text-muted-foreground">CAPTION PREVIEW</Text>
-        <Text style={{ fontSize: HUD_FONT_SIZES[app.hudSize()], color: app.effectiveFinalColor(), opacity: 0.78 }}>
-          这是已经确认识别完成的上一句字幕效果。
-        </Text>
-        <View class="pl-2" style={{ borderLeftWidth: 2, borderColor: app.effectivePendingColor() }}>
-          <Text style={{ fontSize: HUD_FONT_SIZES[app.hudSize()], color: app.effectivePendingColor() }}>
-            这是正在流式识别中的待确定句子...
-          </Text>
-        </View>
+        <CaptionText testID="caption-preview-text" captions={() => previewCaptions} />
       </View>
 
       <View>
