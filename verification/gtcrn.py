@@ -2,14 +2,14 @@
 # requires-python = ">=3.10"
 # dependencies = ["numpy", "onnx==1.23.2", "onnxruntime==1.32.0"]
 # ///
-"""Replay and check the exact GTCRN cache rewrite on the pinned ONNX export."""
+"""Replay and check the lossless GTCRN graph rewrite on the pinned ONNX export."""
 
 import argparse
 import hashlib
 import os
-from pathlib import Path
 import subprocess
 import tempfile
+from pathlib import Path
 
 import numpy as np
 import onnx
@@ -98,6 +98,54 @@ def rewrite(model):
         assert nodes[i + 2].op_type == "Reshape"
         nodes[i + 1].CopyFrom(helper.make_node("Concat", inputs, [out(i + 1)], axis=2))
         removed.update(out(j) for j in (i - 2, i - 1, i))
+    # A single forward step returns the same state as Y [1,1,1,16]
+    # and Y_h [1,1,16]. Use those directly for the cache and projection.
+    def constant(key, values):
+        g.initializer.append(numpy_helper.from_array(np.array(values, dtype=np.int64), key))
+        return key
+
+    gain = constant("gain_shape", [1, 8, 1, 1])
+    for i in (47, 83, 119, 287, 327, 367):
+        gru = nodes[i]
+        assert gru.op_type == "GRU" and shapes[gru.input[0]] == [1, 1, 8]
+        assert [n.op_type for n in nodes[i + 1:i + 4]] == ["Squeeze", "Transpose", "MatMul"]
+        assert shapes[out(i)] == shapes[out(i + 15)] == [1, 1, 1, 16]
+        assert shapes[gru.output[1]] == shapes[out(i + 2)] == [1, 1, 16]
+        assert nodes[i + 15].input[0] == gru.output[1] and nodes[i + 15].op_type == "Reshape"
+        nodes[i + 3].input[0] = gru.output[1]
+        gru.output[0] = out(i + 15)
+        nodes[i + 15].Clear()
+        # Sigmoid is elementwise. Move the singleton axes just once after it.
+        assert nodes[i + 6].op_type == "Sigmoid" and shapes[out(i + 4)] == [1, 1, 8]
+        assert shapes[out(i + 7)] == [1, 8, 1, 1]
+        nodes[i + 6].input[0] = out(i + 4)
+        nodes[i + 7].CopyFrom(helper.make_node("Reshape", [out(i + 6), gain], [out(i + 7)]))
+        removed.update(out(i + j) for j in (1, 2, 5))
+
+    # Three contiguous frequency slices replace per-element gathers. Leave
+    # the first (129-bin) window intact to preserve ORT's MatMul fusion.
+    axis = constant("freq_axis", [3])
+    bounds = [(constant(f"lo{k}", [k]), constant(f"hi{k}", [k + 33])) for k in range(3)]
+    windows = {}
+    for i in (34, 70, 106, 271, 311, 351):
+        first, second, transpose = nodes[i - 1:i + 2]
+        assert first.op_type == second.op_type == "Gather" and second.input[0] == out(i - 1)
+        assert transpose.op_type == "Transpose" and nodes[i + 2].op_type == "Reshape"
+        src = first.input[0]
+        assert shapes[src] == [1, 8, 1, 35] and shapes[out(i + 2)] == [1, 24, 1, 33]
+        assert first.attribute[0].i == 2 and second.attribute[0].i == 4
+        np.testing.assert_array_equal(data[first.input[1]], [[0]])
+        np.testing.assert_array_equal(data[second.input[1]], np.arange(33) + np.arange(3)[:, None])
+        assert list(transpose.attribute[0].ints) == [0, 1, 2, 4, 3, 5]
+        parts = [f"window_{i}_{k}" for k in range(3)]
+        windows[i] = [
+            helper.make_node("Slice", [src, lo, hi, axis], [part])
+            for (lo, hi), part in zip(bounds, parts, strict=True)
+        ]
+        second.CopyFrom(helper.make_node("Concat", parts, [out(i)], axis=2))
+        nodes[i + 2].input[0] = out(i)
+        removed.update([out(i - 1), out(i + 1)])
+
     # Real and imaginary inputs already have these shapes earlier in the graph.
     assert shapes[out(1)] == shapes[out(401)] == shapes[out(3)] == shapes[out(404)]
     for n in nodes[403:]:
@@ -132,7 +180,11 @@ def rewrite(model):
             n.Clear()
         slices[0][2].CopyFrom(helper.make_node("Split", [src], outputs, axis=dim, split=widths))
 
-    keep = [n for n in g.node if n.output and n.output[0] not in removed]
+    keep = []
+    for i, n in enumerate(g.node):
+        keep.extend(windows.get(i, ()))
+        if n.output and n.output[0] not in removed:
+            keep.append(n)
     used = {k for n in keep for k in n.input}
     for field, items in [
         (g.node, keep),

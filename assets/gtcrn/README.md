@@ -5,9 +5,9 @@ Echo ships a lossless graph rewrite of [gtcrn_simple.onnx from sherpa-onnx](http
 | File | Bytes | SHA-256 |
 |---|---:|---|
 | Upstream | 535638 | `e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534` |
-| Bundled | 191877 | `5b36ccf33c369c48f2408a0e8c470ba9f3f47afdd43e4fdfb53b9de074307711` |
+| Bundled | 189216 | `ff9dfc55cb67247e8a5974d79280a69f35e6a2dedec7deb3f7c16e8da766042a` |
 
-The [rewrite script](../../verification/gtcrn.py) checks the static index maps, replaces cache updates with contiguous copies and reuses existing weights. It preserves the streaming interface and floating-point precision. To regenerate the graph in memory, compare all four outputs bit for bit on the CPU and verify the bundled file, run this from the repository root.
+The [rewrite script](../../verification/gtcrn.py) checks the static index maps, replaces cache updates with contiguous copies and reuses existing weights. It also builds six frequency windows from contiguous slices and reuses the outputs of six single-step GRUs. It preserves the streaming interface and floating-point precision. To regenerate the graph in memory, compare all four outputs bit for bit on the CPU and verify the bundled file, run this from the repository root.
 
 ```sh
 uv run verification/gtcrn.py --frames 10000
