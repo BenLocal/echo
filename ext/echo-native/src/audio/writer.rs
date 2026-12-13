@@ -250,7 +250,7 @@ impl FlacWriter {
         // adaptive predictor, constant or verbatim subframes without also
         // evaluating every fixed predictor on the recording thread.
         let mut config = Encoder::default();
-        config.block_size = 2048;
+        config.block_size = 4096;
         config.subframe_coding.use_fixed = false;
         let config = config.into_verified().map_err(|(_, e)| e)?;
         let (mut file, tmp) = temporary(out, "flac.tmp")?;

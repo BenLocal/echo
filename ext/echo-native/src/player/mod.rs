@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use symphonia::core::audio::SampleBuffer;
+use symphonia::core::audio::{AudioBufferRef, SampleBuffer, Signal};
 use symphonia::core::codecs::Decoder;
 use symphonia::core::errors::Error as DecodeError;
 use symphonia::core::formats::{FormatReader, SeekMode, SeekTo};
@@ -114,32 +114,40 @@ impl AudioReader {
                 Err(DecodeError::DecodeError(_)) => continue,
                 Err(e) => return Err(e.into()),
             };
-            let skip = self.target.saturating_sub(packet.ts());
-            if skip >= decoded.frames() as u64 {
+            let skip = self.target.saturating_sub(packet.ts()) as usize;
+            if skip >= decoded.frames() {
                 continue;
             }
-            let spec = *decoded.spec();
-            let channels = spec.channels.count().max(1);
-            if self
-                .buffer
-                .as_ref()
-                .is_none_or(|buf| buf.capacity() < decoded.frames() * channels)
-            {
-                self.buffer = Some(SampleBuffer::new(decoded.capacity() as u64, spec));
-            }
-            let buffer = self.buffer.as_mut().unwrap();
-            buffer.copy_interleaved_ref(decoded);
-            let data = &buffer.samples()[skip as usize * channels..];
-            if channels == 1 {
-                samples.extend_from_slice(data);
-            } else {
-                samples.extend(
-                    data.chunks_exact(channels)
-                        .map(|f| f.iter().sum::<f32>() / channels as f32),
-                );
-            }
+            push_decoded(&mut self.buffer, decoded, skip, samples);
             return Ok(true);
         }
+    }
+}
+
+fn push_decoded(
+    slot: &mut Option<SampleBuffer<f32>>,
+    decoded: AudioBufferRef<'_>,
+    skip: usize,
+    samples: &mut Vec<f32>,
+) {
+    let spec = *decoded.spec();
+    let channels = spec.channels.count().max(1);
+    if slot
+        .as_ref()
+        .is_none_or(|buf| buf.capacity() < decoded.frames() * channels)
+    {
+        *slot = Some(SampleBuffer::new(decoded.capacity() as u64, spec));
+    }
+    let buffer = slot.as_mut().unwrap();
+    buffer.copy_interleaved_ref(decoded);
+    let data = &buffer.samples()[skip * channels..];
+    if channels == 1 {
+        samples.extend_from_slice(data);
+    } else {
+        samples.extend(
+            data.chunks_exact(channels)
+                .map(|f| f.iter().sum::<f32>() / channels as f32),
+        );
     }
 }
 
@@ -182,6 +190,32 @@ pub fn compute_waveform(path: &Path, bins: usize) -> Result<Vec<f64>> {
     decode_waveform(path, bins)
 }
 
+fn push_bars<T>(
+    bars: &mut [f64],
+    total: usize,
+    offset: &mut usize,
+    bin: &mut usize,
+    peak: &mut f64,
+    mut slice: &[T],
+    mut chunk_max: impl FnMut(&[T]) -> f64,
+) {
+    let bins = bars.len();
+    while !slice.is_empty() && *offset < total {
+        let end = bar_end(*bin, bins, total);
+        let count = (end - *offset).min(slice.len());
+        if count > 0 {
+            *peak = peak.max(chunk_max(&slice[..count]));
+        }
+        *offset += count;
+        slice = &slice[count..];
+        bars[*bin] = 0.08 + peak.min(1.0) * 0.88;
+        if *offset == end {
+            *peak = 0.0;
+            *bin += 1;
+        }
+    }
+}
+
 fn decode_waveform(path: &Path, bins: usize) -> Result<Vec<f64>> {
     let bins = bins.max(1);
     let mut reader = AudioReader::open(path, 0)?;
@@ -194,24 +228,83 @@ fn decode_waveform(path: &Path, bins: usize) -> Result<Vec<f64>> {
         }
     };
     let mut bars = vec![0.10; bins];
-    let mut offset = 0;
-    let mut bin = 0;
-    let mut peak = 0.0_f32;
-    while offset < total && (!samples.is_empty() || reader.append(&mut samples)?) {
-        let mut rest = samples.as_slice();
-        while !rest.is_empty() && offset < total {
-            let end = bar_end(bin, bins, total);
-            let count = (end - offset).min(rest.len());
-            peak = rest[..count].iter().fold(peak, |p, x| p.max(x.abs()));
-            offset += count;
-            rest = &rest[count..];
-            bars[bin] = 0.08 + f64::from(peak.min(1.0)) * 0.88;
-            if offset == end {
-                peak = 0.0;
-                bin += 1;
+    let (mut offset, mut bin, mut peak) = (0, 0, 0.0_f64);
+    if reader.frames.is_none() {
+        push_bars(
+            &mut bars,
+            total,
+            &mut offset,
+            &mut bin,
+            &mut peak,
+            &samples,
+            |c| f64::from(c.iter().fold(0.0_f32, |m, &x| m.max(x.abs()))),
+        );
+    } else {
+        while offset < total {
+            let packet = match reader.format.next_packet() {
+                Ok(packet) => packet,
+                Err(DecodeError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    break;
+                }
+                Err(DecodeError::ResetRequired) => {
+                    reader.decoder.reset();
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if packet.track_id() != reader.track_id {
+                continue;
+            }
+            let decoded = match reader.decoder.decode(&packet) {
+                Ok(audio) => audio,
+                Err(DecodeError::DecodeError(_)) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let ch = decoded.spec().channels.count().max(1);
+            match &decoded {
+                AudioBufferRef::S32(buf) if ch == 1 => {
+                    push_bars(
+                        &mut bars,
+                        total,
+                        &mut offset,
+                        &mut bin,
+                        &mut peak,
+                        buf.chan(0),
+                        |c| {
+                            f64::from(c.iter().fold(0u32, |m, &x| m.max(x.unsigned_abs())))
+                                / 2_147_483_648.0
+                        },
+                    );
+                }
+                AudioBufferRef::S16(buf) if ch == 1 => {
+                    push_bars(
+                        &mut bars,
+                        total,
+                        &mut offset,
+                        &mut bin,
+                        &mut peak,
+                        buf.chan(0),
+                        |c| {
+                            f64::from(c.iter().fold(0u16, |m, &x| m.max(x.unsigned_abs())))
+                                / 32768.0
+                        },
+                    );
+                }
+                _ => {
+                    samples.clear();
+                    push_decoded(&mut reader.buffer, decoded, 0, &mut samples);
+                    push_bars(
+                        &mut bars,
+                        total,
+                        &mut offset,
+                        &mut bin,
+                        &mut peak,
+                        &samples,
+                        |c| f64::from(c.iter().fold(0.0_f32, |m, &x| m.max(x.abs()))),
+                    );
+                }
             }
         }
-        samples.clear();
     }
     if offset == 0 {
         bars.fill(0.12);

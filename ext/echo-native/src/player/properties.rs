@@ -1,5 +1,5 @@
 use super::*;
-use crate::audio::writer::write_flac_i16;
+use crate::audio::writer::{write_flac_i16, write_wav_i16};
 use proptest::prelude::*;
 
 proptest! {
@@ -153,5 +153,55 @@ fn paused_playback_can_resume_replace_buffers_or_stop_without_a_polling_timer() 
             play(position);
         }
         wait_for_advance(position, if position == 1000 { 11 } else { position + 11 });
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn legacy_waveform_matches_decoded_reference_peaks(
+        pcm in prop::collection::vec(any::<i16>(), 0..=20_000),
+        bins in 1usize..=200,
+        use_flac in any::<bool>(),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(if use_flac { "clip.flac" } else { "clip.wav" });
+        if use_flac {
+            write_flac_i16(&path, &pcm, 16_000).unwrap();
+            // Strip the EcHo metadata block just like older recordings before v1.1.
+            let mut bytes = std::fs::read(&path).unwrap();
+            if bytes.get(46..51) == Some(b"EcHo\x01") {
+                bytes.drain(42..323);
+                bytes[4] |= 0x80;
+                std::fs::write(&path, bytes).unwrap();
+            }
+        } else {
+            write_wav_i16(&path, &pcm, 16_000).unwrap();
+        }
+
+        let got = decode_waveform(&path, bins).unwrap();
+        let decoded = decode_audio_from(&path, 0).unwrap();
+        let total = decoded.samples.len();
+        prop_assert_eq!(got.len(), bins);
+
+        for (b, &actual) in got.iter().enumerate() {
+            let expected = if total == 0 {
+                0.12
+            } else if total < bins && b >= total {
+                0.10
+            } else {
+                let start = if b == 0 { 0 } else { bar_end(b - 1, bins, total) };
+                let end = bar_end(b, bins, total);
+                let peak = decoded.samples[start..end]
+                    .iter()
+                    .fold(0.0_f64, |m, &s| m.max(f64::from(s.abs())));
+                0.08 + peak.min(1.0) * 0.88
+            };
+            prop_assert!(
+                (actual - expected).abs() < 1e-5,
+                "bin {b}/{bins} (len {total}, flac={use_flac}): got {actual}, expected {expected}"
+            );
+        }
     }
 }

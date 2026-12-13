@@ -177,44 +177,38 @@ impl Database {
         started_at: i64,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            r#"
-            INSERT INTO sessions (
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO sessions (
                 id, title, source_type, status, codec, asr_provider,
                 audio_path, audio_byte_size, started_at, ended_at, duration_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, NULL, 0)
-            "#,
-            params![
-                id,
-                title,
-                source_type,
-                status,
-                codec,
-                asr_provider,
-                audio_path,
-                started_at
-            ],
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, NULL, 0)",
         )?;
+        stmt.execute(params![
+            id,
+            title,
+            source_type,
+            status,
+            codec,
+            asr_provider,
+            audio_path,
+            started_at
+        ])?;
         Ok(())
     }
 
     /// Periodically updates the in-progress session duration during recording.
     pub fn update_session_progress(&self, id: &str, duration_ms: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE sessions SET duration_ms = ?2 WHERE id = ?1",
-            params![id, duration_ms.max(0)],
-        )?;
+        let mut stmt = conn.prepare_cached("UPDATE sessions SET duration_ms = ?2 WHERE id = ?1")?;
+        stmt.execute(params![id, duration_ms.max(0)])?;
         Ok(())
     }
 
     /// Updates session lifecycle status (`"recording"`, `"paused"`, `"completed"`, `"recovered"`).
     pub fn set_session_status(&self, id: &str, status: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        let changed = conn.execute(
-            "UPDATE sessions SET status = ?2 WHERE id = ?1",
-            params![id, status],
-        )?;
+        let mut stmt = conn.prepare_cached("UPDATE sessions SET status = ?2 WHERE id = ?1")?;
+        let changed = stmt.execute(params![id, status])?;
         anyhow::ensure!(changed == 1, "recording session missing");
         Ok(())
     }
@@ -230,25 +224,23 @@ impl Database {
         status: &str,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            r#"
-            UPDATE sessions
-               SET audio_path = ?2,
-                   audio_byte_size = ?3,
-                   ended_at = ?4,
-                   duration_ms = ?5,
-                   status = ?6
-             WHERE id = ?1
-            "#,
-            params![
-                id,
-                audio_path,
-                audio_byte_size.max(0),
-                ended_at,
-                duration_ms.max(0),
-                status
-            ],
+        let mut stmt = conn.prepare_cached(
+            "UPDATE sessions
+                SET audio_path = ?2,
+                    audio_byte_size = ?3,
+                    ended_at = ?4,
+                    duration_ms = ?5,
+                    status = ?6
+              WHERE id = ?1",
         )?;
+        stmt.execute(params![
+            id,
+            audio_path,
+            audio_byte_size.max(0),
+            ended_at,
+            duration_ms.max(0),
+            status
+        ])?;
         Ok(())
     }
 
@@ -259,23 +251,17 @@ impl Database {
             return Ok(false);
         }
         let conn = self.conn.lock().unwrap();
-        let rows = conn.execute(
-            "UPDATE sessions SET title = ?2 WHERE id = ?1",
-            params![id, trimmed],
-        )?;
+        let mut stmt = conn.prepare_cached("UPDATE sessions SET title = ?2 WHERE id = ?1")?;
+        let rows = stmt.execute(params![id, trimmed])?;
         Ok(rows > 0)
     }
 
     /// Deletes a session (cascading to segments and FTS5) and returns its `audio_path` for disk cleanup.
     pub fn delete_session(&self, id: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn
-            .query_row(
-                "DELETE FROM sessions WHERE id = ?1 RETURNING audio_path",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?)
+        let mut stmt =
+            conn.prepare_cached("DELETE FROM sessions WHERE id = ?1 RETURNING audio_path")?;
+        Ok(stmt.query_row([id], |row| row.get(0)).optional()?)
     }
 
     pub fn list_unfinished_sessions(&self) -> Result<Vec<SessionSummary>> {
@@ -354,23 +340,21 @@ impl Database {
     ) -> Result<SegmentDto> {
         let created_at = now_unix_ms();
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            r#"
-            INSERT INTO segments (
+        let mut stmt = conn.prepare_cached(
+            "INSERT INTO segments (
                 session_id, start_ms, end_ms, text, speaker, is_final, is_bookmarked, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-            "#,
-            params![
-                session_id,
-                start_ms.max(0),
-                end_ms.max(start_ms.max(0)),
-                text,
-                speaker,
-                is_final,
-                is_bookmarked,
-                created_at
-            ],
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
+        stmt.execute(params![
+            session_id,
+            start_ms.max(0),
+            end_ms.max(start_ms.max(0)),
+            text,
+            speaker,
+            is_final,
+            is_bookmarked,
+            created_at
+        ])?;
         let id = conn.last_insert_rowid();
         Ok(SegmentDto {
             id,
@@ -388,13 +372,11 @@ impl Database {
     /// Returns all segments for `session_id` ordered chronologically.
     pub fn get_session_segments(&self, session_id: &str) -> Result<Vec<SegmentDto>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT id, session_id, start_ms, end_ms, text, speaker, is_final, is_bookmarked, created_at
-              FROM segments
-             WHERE session_id = ?1
-             ORDER BY start_ms ASC, id ASC
-            "#,
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, session_id, start_ms, end_ms, text, speaker, is_final, is_bookmarked, created_at
+               FROM segments
+              WHERE session_id = ?1
+              ORDER BY start_ms ASC, id ASC",
         )?;
         Ok(stmt
             .query_map([session_id], map_segment)?
@@ -403,35 +385,31 @@ impl Database {
 
     pub fn toggle_bookmark(&self, segment_id: i64) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn.query_row(
+        let mut stmt = conn.prepare_cached(
             "UPDATE segments SET is_bookmarked = NOT is_bookmarked WHERE id = ?1 RETURNING is_bookmarked",
-            [segment_id], |row| row.get(0),
-        ).optional()?.unwrap_or(false))
+        )?;
+        Ok(stmt
+            .query_row([segment_id], |row| row.get(0))
+            .optional()?
+            .unwrap_or(false))
     }
 
     pub fn delete_segment(&self, segment_id: i64) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn
-            .query_row(
-                "DELETE FROM segments WHERE id = ?1 RETURNING session_id",
-                [segment_id],
-                |row| row.get(0),
-            )
-            .optional()?)
+        let mut stmt =
+            conn.prepare_cached("DELETE FROM segments WHERE id = ?1 RETURNING session_id")?;
+        Ok(stmt.query_row([segment_id], |row| row.get(0)).optional()?)
     }
 
     pub fn bookmark_latest(&self, session_id: &str) -> Result<Option<i64>> {
         let conn = self.conn.lock().unwrap();
-        Ok(conn
-            .query_row(
-                "UPDATE segments SET is_bookmarked = 1 WHERE id = (
+        let mut stmt = conn.prepare_cached(
+            "UPDATE segments SET is_bookmarked = 1 WHERE id = (
                  SELECT id FROM segments WHERE session_id = ?1
                  ORDER BY start_ms DESC, id DESC LIMIT 1
              ) RETURNING id",
-                [session_id],
-                |row| row.get(0),
-            )
-            .optional()?)
+        )?;
+        Ok(stmt.query_row([session_id], |row| row.get(0)).optional()?)
     }
 
     /// Use FTS5 for literal phrases and escaped LIKE for shorter queries.
@@ -468,11 +446,13 @@ impl Database {
         bins: usize,
         decode: impl FnOnce() -> Result<Vec<f64>>,
     ) -> Result<Vec<f64>> {
-        let cached = self.conn.lock().unwrap().query_row(
-            "SELECT peaks FROM waveform_cache WHERE session_id=?1 AND stamp=?2",
-            [id, stamp],
-            |row| row.get::<_, Vec<u8>>(0),
-        );
+        let cached = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare_cached(
+                "SELECT peaks FROM waveform_cache WHERE session_id=?1 AND stamp=?2",
+            )?;
+            stmt.query_row([id, stamp], |row| row.get::<_, Vec<u8>>(0))
+        };
         if let Ok(blob) = cached
             && blob.len() == bins * 8
         {
@@ -488,10 +468,11 @@ impl Database {
         }
         let peaks = decode()?;
         let blob: Vec<_> = peaks.iter().flat_map(|v| v.to_le_bytes()).collect();
-        if let Err(err) = self.conn.lock().unwrap().execute(
-            "INSERT OR REPLACE INTO waveform_cache VALUES (?1, ?2, ?3)",
-            params![id, stamp, blob],
-        ) {
+        let conn = self.conn.lock().unwrap();
+        if let Err(err) = conn
+            .prepare_cached("INSERT OR REPLACE INTO waveform_cache VALUES (?1, ?2, ?3)")
+            .and_then(|mut s| s.execute(params![id, stamp, blob]))
+        {
             log::warn!("waveform cache: {err}");
         }
         Ok(peaks)
