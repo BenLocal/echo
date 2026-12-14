@@ -1,0 +1,46 @@
+name: Set up Echo
+description: Install the Rust, NSH, and native dependencies needed to build Echo.
+
+runs:
+  using: composite
+  steps:
+    - name: Install Linux build dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y clang libasound2-dev libgtk-4-dev libssl-dev libwebkitgtk-6.0-dev pkg-config
+
+    - name: Set up Rust
+      shell: bash
+      run: |
+        rustup toolchain install stable --profile minimal --component rustfmt
+        rustup default stable
+
+    - name: Install NSH 0.9.0
+      shell: bash
+      run: |
+        case "$RUNNER_OS" in
+          Linux) platform=linux ;;
+          macOS) platform=macos ;;
+          *) exit 1 ;;
+        esac
+        archive="nsh-$platform-$(uname -m).tar.gz"
+        url="https://github.com/longbridge/nsh/releases/download/v0.9.0/$archive"
+        cd "$(mktemp -d "$RUNNER_TEMP/nsh.XXXXXX")"
+        curl --fail --silent --show-error --location --retry 3 --connect-timeout 30 --max-time 600 --output "$archive" "$url"
+        curl --fail --silent --show-error --location --retry 3 --max-time 30 --output "$archive.sha256" "$url.sha256"
+        shasum -a 256 -c "$archive.sha256"
+        tar -xzf "$archive"
+        echo "$PWD/nsh/bin" >> "$GITHUB_PATH"
+
+    - name: Pre-fetch the locked sherpa-onnx libraries
+      shell: bash
+      run: |
+        version=$(awk '/^name = "sherpa-onnx-sys"$/ { getline; gsub(/"/, "", $3); print $3; exit }' ext/echo-native/Cargo.lock)
+        test -n "$version"
+        dest=$(mktemp -d "$RUNNER_TEMP/sherpa-onnx.XXXXXX")
+        ./scripts/download_sherpa_onnx_libs.sh --version "$version" --dest "$dest"
+        libs=("$dest"/sherpa-onnx-*/lib)
+        test -d "${libs[0]}"
+        echo "SHERPA_ONNX_LIB_DIR=${libs[0]}" >> "$GITHUB_ENV"
