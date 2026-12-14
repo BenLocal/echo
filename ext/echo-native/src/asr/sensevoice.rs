@@ -31,6 +31,7 @@ const VAD_BUFFER_SECONDS: f32 = 60.0;
 
 const PARTIAL_INTERVAL_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 300) / 1000; // 300ms
 const PREROLL_SAMPLES: usize = ((MIN_SPEECH_DURATION_SECS + 0.3) * 16_000.0) as usize; // 0.55s
+const FINAL_PAD: usize = TARGET_SAMPLE_RATE as usize / 4; // 250 ms, buffered audio only
 const COMMIT_OVERLAP_SAMPLES: usize = 8_000; // 0.5s
 const MAX_DECODE_SECS: f32 = 15.0;
 const MAX_DECODE_SAMPLES: usize = (MAX_DECODE_SECS * 16_000.0) as usize;
@@ -107,6 +108,7 @@ pub struct SenseVoiceStreamingEngine {
     committed_until: u64,
     last_candidate: Option<String>,
     partial_sent: bool,
+    longest_preview: Vec<char>,
     preroll: std::collections::VecDeque<f32>,
     current_utterance_id: String,
 }
@@ -162,6 +164,7 @@ impl SenseVoiceStreamingEngine {
             committed_until: 0,
             last_candidate: None,
             partial_sent: false,
+            longest_preview: Vec::new(),
             preroll: std::collections::VecDeque::with_capacity(PREROLL_SAMPLES + VAD_WINDOW_SIZE),
             current_utterance_id: Uuid::new_v4().to_string(),
         })
@@ -173,6 +176,10 @@ impl SenseVoiceStreamingEngine {
         }
         let start_ms = samples_to_ms(self.buf_start.max(self.committed_until));
         let end_ms = samples_to_ms(self.buf_start + self.speech_buf.len() as u64);
+        let words = letters(&text);
+        if words.len() > self.longest_preview.len() {
+            self.longest_preview = words;
+        }
         self.partial_sent = true;
         (self.sink)(AsrOutput::Interim {
             utterance_id: self.current_utterance_id.clone(),
@@ -284,6 +291,7 @@ impl SenseVoiceStreamingEngine {
         self.emit_sentences(&commit.text, start_ms, samples_to_ms(self.committed_until));
         self.last_candidate = None;
         self.partial_sent = false;
+        self.longest_preview.clear();
     }
 
     fn cut_buffer(&mut self, cut: usize) {
@@ -316,19 +324,31 @@ impl SenseVoiceStreamingEngine {
                 let skip =
                     (self.committed_until.saturating_sub(seg_start) as usize).min(samples.len());
                 let from = skip.saturating_sub(COMMIT_OVERLAP_SAMPLES);
-                // Silero can start inside the first syllable. Reuse interim
-                // pre-roll without crossing the previous segment.
-                let onset = seg_start.saturating_sub(self.buf_start) as usize;
-                let lead = onset.min(seg_start.saturating_sub(self.committed_until) as usize);
-                let (audio, lead) = if lead > 0
-                    && onset + samples.len() <= self.speech_buf.len()
-                    && audible_onset(&self.speech_buf[onset - lead..onset], samples)
+                // Index by the absolute sample clock: an early commit may have
+                // removed the original onset from speech_buf.
+                let start = seg_start + from as u64;
+                let (audio, lead, tail) = if let Some(offset) = start.checked_sub(self.buf_start)
+                    && let Some(body) = self.speech_buf.get(offset as usize..)
+                    && body.len() >= samples.len() - from
                 {
-                    (&self.speech_buf[onset - lead..onset + samples.len()], lead)
+                    let offset = offset as usize;
+                    // Keep a partially covered onset frame intact. The
+                    // confirmation window is quantized to 32 ms VAD hops.
+                    let lead = (FINAL_PAD + VAD_WINDOW_SIZE - 1)
+                        .min(offset)
+                        .min(start.saturating_sub(self.committed_until) as usize);
+                    let lead = if audible_onset(&self.speech_buf[offset - lead..offset], samples) {
+                        lead
+                    } else {
+                        0
+                    };
+                    let end = offset + samples.len() - from;
+                    let tail = FINAL_PAD.min(self.speech_buf.len() - end);
+                    (&self.speech_buf[offset - lead..end + tail], lead, tail)
                 } else {
-                    (&samples[from..], 0)
+                    (&samples[from..], 0, 0)
                 };
-                let pieces = self.decode_bounded(audio, skip - from);
+                let pieces = self.decode_bounded(audio, skip - from, tail);
                 let at_ms = |offset: usize| {
                     samples_to_ms(seg_start + (from + offset.saturating_sub(lead)) as u64)
                 };
@@ -360,22 +380,45 @@ impl SenseVoiceStreamingEngine {
             self.since_partial = 0;
             self.last_candidate = None;
             self.partial_sent = false;
+            self.longest_preview.clear();
         }
     }
 
-    fn decode_bounded(&self, samples: &[f32], mut context: usize) -> Vec<Piece> {
+    fn decode_bounded(&self, samples: &[f32], mut context: usize, tail: usize) -> Vec<Piece> {
         let overlap = COMMIT_OVERLAP_SAMPLES.min(MAX_DECODE_SAMPLES / 4);
         let sr = SAMPLE_RATE as f32;
         let mut pieces = Vec::new();
         let mut pos = 0;
         loop {
             let rest = &samples[pos..];
-            if rest.len() <= MAX_DECODE_SAMPLES {
-                if let Some(d) = self.decode_after(rest, context) {
+            let end = rest.len() - tail;
+            if end <= MAX_DECODE_SAMPLES {
+                let rest = &rest[..rest.len().min(MAX_DECODE_SAMPLES)];
+                if let Some(d) = self.decode_final(rest, context, end) {
+                    if let Some(mid) = retry_cut(&d, &self.longest_preview, context, end)
+                        && let Some(first) = self.decode_full(&rest[context..mid])
+                        && agrees_with_preview(&first.text, &self.longest_preview)
+                    {
+                        pieces.push(Piece {
+                            text: first.text,
+                            start: pos + context,
+                            end: pos + mid,
+                        });
+                        // Keep only the original time-aligned suffix. Decoding
+                        // isolated background audio tends to invent new words.
+                        if let Some(last) = drop_context(d, mid as f32 / SAMPLE_RATE as f32) {
+                            pieces.push(Piece {
+                                text: last.text,
+                                start: pos + mid,
+                                end: pos + end,
+                            });
+                        }
+                        return pieces;
+                    }
                     pieces.push(Piece {
                         text: d.text,
                         start: pos + context,
-                        end: samples.len(),
+                        end: pos + end,
                     });
                 }
                 return pieces;
@@ -408,6 +451,28 @@ impl SenseVoiceStreamingEngine {
             context = next_context;
             pos += advance;
         }
+    }
+
+    fn decode_final(&self, samples: &[f32], context: usize, end: usize) -> Option<Decoded> {
+        if end == samples.len() {
+            return self.decode_after(samples, context);
+        }
+        // Right context may already contain the next utterance. Never
+        // publish its words, even if the model omitted token timestamps.
+        self.decode_after(samples, context)
+            .and_then(|d| trim_tail(d, end))
+            .filter(|d| {
+                // A short, unrelated result can indicate a language switch
+                // caused by adjacent audio. Retry without right padding.
+                let preview = &self.longest_preview;
+                if preview.len() < 8 {
+                    return true;
+                }
+                let words = letters(&d.text);
+                words.len() * 2 >= preview.len()
+                    || words.windows(2).any(|w| preview.windows(2).any(|p| p == w))
+            })
+            .or_else(|| self.decode_after(&samples[..end], context))
     }
 
     fn decode_after(&self, samples: &[f32], context: usize) -> Option<Decoded> {
@@ -464,6 +529,9 @@ impl AsrEngine for SenseVoiceStreamingEngine {
                 self.since_partial += window.len();
             }
 
+            if !self.vad.detected() && !self.vad.is_empty() && !self.speech_buf.is_empty() {
+                self.speech_buf.extend_from_slice(window);
+            }
             self.preroll.extend(window);
             let excess = self.preroll.len().saturating_sub(PREROLL_SAMPLES);
             if excess > 0 {
@@ -630,6 +698,63 @@ pub(crate) fn drop_context(decoded: Decoded, context_secs: f32) -> Option<Decode
     })
 }
 
+fn trim_tail(mut d: Decoded, end: usize) -> Option<Decoded> {
+    if d.timestamps.len() != d.tokens.len() || d.timestamps.is_empty() {
+        return None;
+    }
+    let until = end as f32 / SAMPLE_RATE as f32;
+    let n = d.timestamps.iter().take_while(|&&t| t < until).count();
+    // A closing separator often lands just inside the silence.
+    let n = n + d.tokens[n..]
+        .iter()
+        .take_while(|t| is_sentence_end(t))
+        .count();
+    if n < d.tokens.len() {
+        d.tokens.truncate(n);
+        d.timestamps.truncate(n);
+        d.text = join_tokens(&d.tokens);
+    }
+    has_caption_content(&d.text).then_some(d)
+}
+
+fn letters(text: &str) -> Vec<char> {
+    text.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+// A growing window sometimes collapses to a couple of words. Retry
+// once, only when the live preview also provides independent evidence.
+fn retry_cut(d: &Decoded, preview: &[char], start: usize, end: usize) -> Option<usize> {
+    let len = end - start;
+    if len < 6 * SAMPLE_RATE as usize
+        || preview.len() < 8
+        || d.timestamps.is_empty()
+        || d.timestamps.len() != d.tokens.len()
+    {
+        return None;
+    }
+    let count = letters(&d.text).len();
+    if count == 0 || count * SAMPLE_RATE as usize > len || count * 2 >= preview.len() {
+        return None;
+    }
+    let mid = start + (len / 2).min(5 * SAMPLE_RATE as usize);
+    // Do not split a cluster of tokens straddling the cut. If the
+    // original has a nearby pause, leave the whole cluster in the suffix.
+    let sr = SAMPLE_RATE as usize;
+    let cut = d.timestamps.windows(2).find_map(|t| {
+        let next = (t[1] * SAMPLE_RATE as f32) as usize;
+        (t[1] - t[0] >= 0.5 && next.abs_diff(mid) <= sr / 2).then(|| next.saturating_sub(sr / 10))
+    });
+    Some(cut.unwrap_or(mid))
+}
+
+fn agrees_with_preview(text: &str, preview: &[char]) -> bool {
+    let words = letters(text);
+    words.len() >= 6
+        && words
+            .windows(4)
+            .any(|w| w.iter().any(|c| *c != w[0]) && preview.windows(4).any(|p| p == w))
+}
+
 fn has_caption_content(text: &str) -> bool {
     text.chars().any(|c| !c.is_whitespace() && !is_punct(c))
 }
@@ -696,4 +821,68 @@ pub fn split_sentences(text: &str, start_ms: i64, end_ms: i64) -> Vec<TimedSente
 
 fn is_punct(c: char) -> bool {
     ",.!?;:，。！？、；：…—～·「」『』（）《》【】〈〉“”‘’".contains(c)
+}
+
+#[cfg(test)]
+mod final_tests {
+    use super::*;
+
+    fn decoded(text: &str, times: &[f32]) -> Decoded {
+        Decoded {
+            text: text.into(),
+            tokens: text.chars().map(|c| c.to_string()).collect(),
+            timestamps: times.to_vec(),
+        }
+    }
+
+    #[test]
+    fn right_padding_keeps_closing_punctuation_but_not_next_words() {
+        let d = decoded("好。下句", &[0.8, 1.01, 1.05, 1.15]);
+        assert_eq!(
+            trim_tail(d, SAMPLE_RATE as usize),
+            Some(decoded("好。", &[0.8, 1.01]))
+        );
+        assert!(trim_tail(decoded("好", &[]), FINAL_PAD).is_none());
+        assert!(trim_tail(decoded("下", &[0.25]), FINAL_PAD).is_none());
+    }
+
+    #[test]
+    fn retry_keeps_a_close_token_cluster_together() {
+        let sr = SAMPLE_RATE as usize;
+        let d = decoded("走你好呀。", &[1.5, 3.6, 3.78, 3.96, 7.14]);
+        let mid = retry_cut(&d, &letters("一直沿着大路往前走"), sr / 2, sr * 72 / 10).unwrap();
+        assert_eq!(mid, sr * 7 / 2);
+        assert_eq!(
+            drop_context(d, mid as f32 / SAMPLE_RATE as f32)
+                .unwrap()
+                .text,
+            "你好呀。"
+        );
+    }
+
+    #[test]
+    fn sparse_retry_requires_evidence_and_uncommitted_audio() {
+        let sr = SAMPLE_RATE as usize;
+        let preview = letters("下一步往上往下走，就到了");
+        let d = decoded("头。", &[1.0, 1.5]);
+        assert_eq!(retry_cut(&d, &preview, sr, 14 * sr), Some(6 * sr));
+        assert_eq!(retry_cut(&d, &preview, sr, 7 * sr), Some(4 * sr));
+        assert_eq!(retry_cut(&d, &preview, sr, 6 * sr), None);
+        assert_eq!(retry_cut(&d, &[], 0, 10 * sr), None);
+        assert_eq!(
+            retry_cut(&decoded("。", &[1.0]), &preview, 0, 10 * sr),
+            None
+        );
+        assert_eq!(retry_cut(&decoded("你好", &[]), &preview, 0, 10 * sr), None);
+        assert_eq!(
+            retry_cut(&decoded("这里没有漏字", &[0.5; 6]), &preview, 0, 10 * sr),
+            None
+        );
+        assert!(agrees_with_preview("请往上往下走。", &preview));
+        assert!(!agrees_with_preview("其他完全不同的内容", &preview));
+        assert!(!agrees_with_preview(
+            "啊啊啊啊啊啊",
+            &letters("啊啊啊啊啊啊啊啊")
+        ));
+    }
 }
