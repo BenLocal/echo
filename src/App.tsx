@@ -145,6 +145,7 @@ export default function App() {
     <>
       <Window
         id="main" title="Echo" defaultSize={{ width: 1120, height: 740 }} minSize={{ width: 780, height: 520 }}
+        transparent={platform.os === "macos"}
         titleBar={{ style: "hidden", height: 42 }} restoreBounds open={app.mainWindowOpen()} closeOnPress={false}
         onClosePress={() => {
           if (app.keepInBackground()) { app.mainWindowOpen.set(false); app.showToast("主窗口已隐藏，后台继续运行"); }
