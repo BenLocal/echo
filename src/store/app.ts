@@ -5,6 +5,8 @@ import {
   type AppConfig,
   type AudioDeviceDto,
   type AudioTestStatusDto,
+  type CloudPluginDto,
+  type CloudSettingFieldDto,
   type ExportPreviewDto,
   type LocalModelDto,
   type SegmentDto,
@@ -47,9 +49,7 @@ const DEFAULT_CONFIG = {
   cloudProvider: builtinCloudProviders[0] as string,
   cloudEndpoint: "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
   cloudApiKey: "",
-  iflytekEndpoint: "",
-  iflytekApiKey: "",
-  iflytekApiSecret: "",
+  cloudPluginSettings: {},
 } as const satisfies AppConfig;
 
 function normalizeConfig(cfg: Partial<AppConfig>) {
@@ -74,9 +74,7 @@ function normalizeConfig(cfg: Partial<AppConfig>) {
     cloudProvider: cfg.cloudProvider || builtinCloudProviders[0],
     cloudEndpoint: cfg.cloudEndpoint ?? DEFAULT_CONFIG.cloudEndpoint,
     cloudApiKey: cfg.cloudApiKey ?? "",
-    iflytekEndpoint: cfg.iflytekEndpoint ?? "",
-    iflytekApiKey: cfg.iflytekApiKey ?? "",
-    iflytekApiSecret: cfg.iflytekApiSecret ?? "",
+    cloudPluginSettings: cfg.cloudPluginSettings ?? {},
   } as const satisfies AppConfig;
 }
 
@@ -103,38 +101,73 @@ export const asrMode = field("asrMode");
 export const localModel = field("localModel");
 export const vadSilenceMs = field("vadSilenceMs");
 export const cloudProvider = field("cloudProvider");
-export const optionalCloudProvider = signal<string | null>(null);
-export const usesOptionalCloudProvider = () => cloudProvider() === optionalCloudProvider();
+export const cloudPlugins = signal<CloudPluginDto[]>([]);
+const cloudPluginSettings = field("cloudPluginSettings");
+const selectedCloudPlugin = () => cloudPlugins().find((plugin) => plugin.name === cloudProvider());
 export const cloudProviderSupported = () => {
   const name = cloudProvider().toLowerCase();
-  return usesOptionalCloudProvider() || name.includes("funasr") || name.includes("deepgram");
+  return Boolean(selectedCloudPlugin()) || name.includes("funasr") || name.includes("deepgram");
 };
+const builtinCloudFields: CloudSettingFieldDto[] = [
+  { key: "endpoint", label: "WebSocket 地址", placeholder: "wss://api.deepgram.com/v1/listen", inputType: "url", required: false },
+  { key: "apiKey", label: "API Key", placeholder: "可选（FunASR 内网可留空）", inputType: "password", required: false },
+];
 
-// The editor, connection test and recording request resolve the same fields.
-// A provider switch must never reuse the other provider's credentials.
-const cloudFields = () => usesOptionalCloudProvider()
-  ? { cloudEndpoint: "iflytekEndpoint", cloudApiKey: "iflytekApiKey", cloudApiSecret: "iflytekApiSecret" } as const
-  : { cloudEndpoint: "cloudEndpoint", cloudApiKey: "cloudApiKey", cloudApiSecret: null } as const;
+export function cloudSettingFields() {
+  return selectedCloudPlugin()?.fields ?? (cloudProviderSupported() ? builtinCloudFields : []);
+}
 
-export const cloudConnection = computed(() => {
-  const { cloudEndpoint, cloudApiKey, cloudApiSecret } = cloudFields();
-  const cfg = config();
-  return {
-    cloudProvider: cfg.cloudProvider,
-    cloudEndpoint: cfg[cloudEndpoint],
-    cloudApiKey: cfg[cloudApiKey],
-    cloudApiSecret: cloudApiSecret ? cfg[cloudApiSecret] : undefined,
-  };
-});
+function selectedCloudSettings() {
+  const plugin = selectedCloudPlugin();
+  if (!plugin) return undefined;
+  const settings = cloudPluginSettings();
+  return Object.prototype.hasOwnProperty.call(settings, plugin.name) ? settings[plugin.name] : {};
+}
+
+export function cloudSettingValue(key: string): string {
+  const pluginSettings = selectedCloudSettings();
+  if (pluginSettings) {
+    return Object.prototype.hasOwnProperty.call(pluginSettings, key) ? pluginSettings[key] : "";
+  }
+  return key === "endpoint" ? config().cloudEndpoint : config().cloudApiKey;
+}
 
 const beginCloudTest = latestRequest();
-export function setCloudField(key: keyof ReturnType<typeof cloudConnection>, value: string) {
-  const field = key === "cloudProvider" ? key : cloudFields()[key];
-  if (!field) return;
+function resetCloudTest() {
   beginCloudTest();
   cloudTestStatus.set(null);
-  void persistConfig({ [field]: value });
 }
+
+export function selectCloudProvider(name: string) {
+  resetCloudTest();
+  void persistConfig({ cloudProvider: name });
+}
+
+export function persistCloudSetting(key: string, value: string) {
+  resetCloudTest();
+  const pluginSettings = selectedCloudSettings();
+  if (!pluginSettings) {
+    return persistConfig(key === "endpoint" ? { cloudEndpoint: value } : { cloudApiKey: value });
+  }
+  return persistConfig({
+    cloudPluginSettings: {
+      ...cloudPluginSettings(),
+      [cloudProvider()]: { ...pluginSettings, [key]: value },
+    },
+  });
+}
+
+// Connection tests and recordings must use the same provider-specific snapshot.
+export const cloudConnection = computed(() => {
+  const pluginSettings = selectedCloudSettings();
+  const builtin = !pluginSettings && cloudProviderSupported();
+  return {
+    cloudProvider: cloudProvider(),
+    cloudEndpoint: builtin ? config().cloudEndpoint : undefined,
+    cloudApiKey: builtin ? config().cloudApiKey : undefined,
+    cloudPluginSettings: pluginSettings,
+  };
+});
 
 // Shell visibility signals
 export const mainWindowOpen = signal<boolean>(true);
@@ -852,10 +885,13 @@ export function stopAudioTest() {
 }
 
 export async function testCloudAsr() {
+  if (!cloudProviderSupported()) return;
   const latest = beginCloudTest();
-  const { cloudProvider, cloudEndpoint, cloudApiKey, cloudApiSecret } = cloudConnection();
+  const { cloudProvider, cloudEndpoint, cloudApiKey, cloudPluginSettings } = cloudConnection();
   cloudTestStatus.set("正在连接...");
-  const message = await EchoNative.testCloudConnection(cloudProvider, cloudEndpoint, cloudApiKey, cloudApiSecret)
+  const message = await EchoNative.testCloudConnection(
+    cloudProvider, cloudEndpoint ?? "", cloudApiKey ?? "", undefined, cloudPluginSettings,
+  )
     .then((result) => result.message, (err) => "测试失败 " + (err as Error).message);
   if (latest()) {
     cloudTestStatus.set(message);
@@ -951,7 +987,7 @@ export async function initApp(): Promise<void> {
         setColorScheme(theme());
         devices.set(res.devices);
         systemAudioStatus.set(res.systemAudioStatus);
-        optionalCloudProvider.set(res.optionalCloudProvider ?? null);
+        cloudPlugins.set(res.cloudPlugins ?? []);
         storageStats.set(res.storage);
         if (isDesktopAvailable) {
           void enqueueLogin(async () => {

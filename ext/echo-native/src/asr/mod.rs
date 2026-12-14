@@ -1,11 +1,6 @@
 //! Unified `AsrEngine` trait and speech-to-text pipeline abstractions.
 
 pub mod cloud;
-// The optional crate formats its own source and may be absent from this checkout.
-#[cfg(echo_iflytek)]
-#[rustfmt::skip]
-#[path = "../../../../crates/iflytek/src/echo_asr_plugin.rs"]
-mod iflytek;
 pub mod local;
 pub mod paraformer;
 mod queue;
@@ -13,19 +8,19 @@ pub mod sensevoice;
 pub mod vad;
 pub mod worker;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
 
+mod cloud_plugins {
+    include!(concat!(env!("OUT_DIR"), "/echo_asr_plugins.rs"));
+}
+
 pub(crate) fn init_cloud_plugins() -> Result<(), String> {
-    #[cfg(echo_iflytek)]
-    {
-        static INIT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
-        INIT.get_or_init(|| iflytek::init().map_err(|err| err.to_string()))
-            .clone()
-    }
-    #[cfg(not(echo_iflytek))]
-    Ok(())
+    static INITIALIZED: OnceLock<Result<(), String>> = OnceLock::new();
+    INITIALIZED
+        .get_or_init(|| cloud_plugins::init().map_err(|err| err.to_string()))
+        .clone()
 }
 
 // Retain only the most recent model per engine. A new configuration must

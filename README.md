@@ -65,6 +65,14 @@ echo/
 
 macOS 14.6 及以上优先回环录制默认输出设备，首次使用时需要授权录制系统音频。开发时使用 `make dev-app` 启动带权限声明的应用。如果原生回环不可用，Echo 会尝试 BlackHole、Loopback 等虚拟输入。使用虚拟输入时需把系统播放同时路由到扬声器和虚拟设备。
 
+## 云端转写插件
+
+在 `crates/<插件名>/src/echo_asr_plugin.rs` 提供 `pub fn init() -> anyhow::Result<()>`，并在其中调用静态 `CloudAsrProvider` 实例的 `init()`。重新构建后，Echo 会在启动时调用发现的插件入口。
+
+插件用 `settings_fields()` 声明字段的键、标签、提示、是否必填和输入类型。设置页根据这些元数据生成输入框，支持文本、密码、网址和数字。转写和测试连接时，插件的 `configure()` 会收到以字段键索引的配置。
+
+本机有 `crates/iflytek` 工程时，Echo 会提供「讯飞转写」。在「设置 → 转写」切到云端模式，填写 IST V2 服务的 WebSocket 地址、API Key 和 API Secret，再点「测试连接」。地址只填写协议、主机和端口时，Echo 会补上 `/turing/v2/ist`。
+
 ## 开发、测试与打包
 
 仓库根目录提供 `Makefile`，默认限制 Rust 编译并发（`JOBS=2`，即 `CARGO_BUILD_JOBS=2` 与 `RAYON_NUM_THREADS=2`），避免本地编译占满机器资源。如需调整并发数，可在命令中传入 `JOBS=4`。

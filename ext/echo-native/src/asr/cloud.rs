@@ -18,43 +18,45 @@ use crate::audio::resampler::f32_to_i16;
 use crate::audio::writer::pcm_bytes;
 use crate::types::CloudTestResultDto;
 
-pub(crate) fn optional_cloud_provider() -> Option<&'static str> {
-    echo_asr_provider::providers()
-        .first()
-        .map(|provider| provider.name())
+pub(crate) fn is_builtin_cloud_provider(provider: &str) -> bool {
+    let builtin = provider.to_ascii_lowercase();
+    builtin.contains("funasr") || builtin.contains("deepgram")
+}
+
+pub(crate) fn legacy_settings(
+    endpoint: Option<String>,
+    api_key: Option<String>,
+    api_secret: Option<String>,
+) -> CloudSettings {
+    [
+        ("endpoint", endpoint),
+        ("apiKey", api_key),
+        ("apiSecret", api_secret),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value)))
+    .collect()
 }
 
 fn resolve_provider(provider: &str) -> Result<Option<&'static dyn CloudAsrProvider>> {
-    let optional = echo_asr_provider::provider(provider);
-    let builtin = provider.to_ascii_lowercase();
+    if let Some(plugin) = echo_asr_provider::provider(provider) {
+        return Ok(Some(plugin));
+    }
     ensure!(
-        optional.is_some() || builtin.contains("funasr") || builtin.contains("deepgram"),
+        is_builtin_cloud_provider(provider),
         "此版本不支持所选的云端转写服务"
     );
-    Ok(optional)
+    Ok(None)
 }
 
-fn configure_provider(
-    provider: &dyn CloudAsrProvider,
-    endpoint: &str,
-    api_key: &str,
-    api_secret: &str,
-    sample_rate: u32,
-) -> Result<Box<dyn CloudAsrSession>> {
-    let settings = CloudSettings::from([
-        ("endpoint".to_owned(), endpoint.to_owned()),
-        ("apiKey".to_owned(), api_key.to_owned()),
-        ("apiSecret".to_owned(), api_secret.to_owned()),
-    ]);
-    provider.configure(&settings, sample_rate)
+fn setting<'a>(settings: &'a CloudSettings, key: &str) -> &'a str {
+    settings.get(key).map(String::as_str).unwrap_or_default()
 }
 
 /// Streaming cloud WebSocket ASR engine.
 pub struct CloudWsAsrEngine {
     provider: String,
-    endpoint: String,
-    api_key: String,
-    api_secret: String,
+    settings: CloudSettings,
     sink: AsrSink,
     warn: Arc<dyn Fn(String) + Send + Sync>,
     worker: Worker<u8>,
@@ -64,17 +66,13 @@ impl CloudWsAsrEngine {
     /// Creates a new cloud streaming engine.
     pub fn new(
         provider: String,
-        endpoint: String,
-        api_key: String,
-        api_secret: String,
+        settings: CloudSettings,
         sink: AsrSink,
         warn: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Self {
         Self {
             provider,
-            endpoint,
-            api_key,
-            api_secret,
+            settings,
             sink,
             warn,
             worker: Worker::default(),
@@ -86,18 +84,14 @@ impl AsrEngine for CloudWsAsrEngine {
     fn start(&mut self, sample_rate: u32) -> Result<()> {
         let optional = resolve_provider(&self.provider)?;
         let optional_session = optional
-            .map(|provider| {
-                configure_provider(
-                    provider,
-                    &self.endpoint,
-                    &self.api_key,
-                    &self.api_secret,
-                    sample_rate,
-                )
-            })
+            .map(|provider| provider.configure(&self.settings, sample_rate))
             .transpose()?;
-        let endpoint = normalize_endpoint(&self.provider, &self.endpoint, sample_rate);
-        let api_key = self.api_key.clone();
+        let endpoint = normalize_endpoint(
+            &self.provider,
+            setting(&self.settings, "endpoint"),
+            sample_rate,
+        );
+        let api_key = setting(&self.settings, "apiKey").to_owned();
         let provider = self.provider.clone();
         let sink = self.sink.clone();
         let warn = self.warn.clone();
@@ -445,20 +439,16 @@ fn parse_cloud_message(
 }
 
 /// Tests WebSocket TLS/handshake connectivity to the configured cloud ASR endpoint.
-pub fn test_cloud_connection(
-    provider: &str,
-    endpoint: &str,
-    api_key: &str,
-    api_secret: &str,
-) -> CloudTestResultDto {
+pub fn test_cloud_connection(provider: &str, settings: &CloudSettings) -> CloudTestResultDto {
     let started = Instant::now();
     let result = resolve_provider(provider).and_then(|optional| {
         if let Some(optional) = optional {
-            return configure_provider(optional, endpoint, api_key, api_secret, 16_000)
+            return optional
+                .configure(settings, 16_000)
                 .and_then(|provider| provider.test());
         }
-        let url = normalize_endpoint(provider, endpoint, 16_000);
-        let mut socket = open_socket(provider, &url, api_key, CONNECT_TIMEOUT)?;
+        let url = normalize_endpoint(provider, setting(settings, "endpoint"), 16_000);
+        let mut socket = open_socket(provider, &url, setting(settings, "apiKey"), CONNECT_TIMEOUT)?;
         let _ = socket.close(None);
         Ok(())
     });
@@ -559,9 +549,7 @@ mod tests {
         let (warn, warnings) = std::sync::mpsc::channel();
         let mut engine = CloudWsAsrEngine::new(
             "Deepgram WS".into(),
-            url,
-            String::new(),
-            String::new(),
+            legacy_settings(Some(url), None, None),
             Arc::new(|_| {}),
             Arc::new(move |msg| warn.send(msg).unwrap()),
         );
@@ -611,9 +599,7 @@ mod tests {
             let (warn, warnings) = std::sync::mpsc::channel();
             let mut engine = CloudWsAsrEngine::new(
                 provider.into(),
-                url,
-                String::new(),
-                String::new(),
+                legacy_settings(Some(url), None, None),
                 Arc::new(|_| {}),
                 Arc::new(move |msg| warn.send(msg).unwrap()),
             );
@@ -660,11 +646,9 @@ mod tests {
                 crate::asr::init_cloud_plugins().unwrap();
             }
             let plugins = echo_asr_provider::providers();
-            prop_assert_eq!(plugins.len(), usize::from(cfg!(echo_iflytek)));
-            prop_assert_eq!(
-                optional_cloud_provider(),
-                cfg!(echo_iflytek).then_some("讯飞转写")
-            );
+            let names: Vec<_> = plugins.iter().map(|p| p.name()).collect();
+            crate::asr::init_cloud_plugins().unwrap();
+            prop_assert_eq!(names, echo_asr_provider::providers().iter().map(|p| p.name()).collect::<Vec<_>>());
             let checker = CheckSettings(
                 CloudSettings::from([
                     ("endpoint".to_owned(), url.clone()),
@@ -673,7 +657,7 @@ mod tests {
                 ]),
                 rate,
             );
-            let err = configure_provider(&checker, &url, &key, &secret, rate)
+            let err = checker.configure(&legacy_settings(Some(url), Some(key), Some(secret)), rate)
                 .err()
                 .unwrap();
             prop_assert_eq!(err.to_string(), "verified");
@@ -758,9 +742,7 @@ mod tests {
             let name = if deepgram { "Deepgram WS" } else { "FunASR WS" };
             let mut engine = CloudWsAsrEngine::new(
                 name.into(),
-                url,
-                String::new(),
-                String::new(),
+                legacy_settings(Some(url), None, None),
                 Arc::new(move |line| tx.send(line).unwrap()),
                 Arc::new(|_| {}),
             );
@@ -787,17 +769,21 @@ mod tests {
 
     #[test]
     fn unavailable_provider_is_rejected_before_connecting() {
-        let result = test_cloud_connection("unavailable local provider", "invalid-url", "", "");
+        let result = test_cloud_connection("unavailable local provider", &CloudSettings::new());
         assert!(!result.ok);
         assert!(result.message.contains("此版本不支持"));
     }
 
-    #[cfg(echo_iflytek)]
     #[test]
     fn registers_the_local_plugin_and_routes_its_configuration() {
         crate::asr::init_cloud_plugins().unwrap();
-        assert_eq!(optional_cloud_provider(), Some("讯飞转写"));
-        let result = test_cloud_connection("讯飞转写", "invalid-url", "", "");
+        if echo_asr_provider::provider("讯飞转写").is_none() {
+            return;
+        }
+        let result = test_cloud_connection(
+            "讯飞转写",
+            &legacy_settings(Some("invalid-url".into()), None, None),
+        );
         assert!(!result.ok);
         assert!(result.message.contains("讯飞"));
     }

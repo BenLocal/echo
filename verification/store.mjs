@@ -22,7 +22,7 @@ Object.assign(host, {
 const initialLogin = Promise.withResolvers();
 Application.launchAtLogin = () => initialLogin.promise;
 await app.initApp();
-assert.equal(listeners.size, 6);
+assert.equal(listeners.size, 7);
 
 let active = null, pending;
 host.startAudioTest = async name => {
@@ -422,7 +422,7 @@ console.log("Cloud stop, immediate restart and quit verified");
 
 // Explicitly clearing a field is different from the initial default.
 const optional = "Extra service";
-app.optionalCloudProvider.set(optional);
+app.cloudPlugins.set([{ name: optional, fields: [] }]);
 for (let mask = 0; mask < 64; mask++) {
   const builtIn = app.builtinCloudProviders[mask % 2];
   const url = "wss://test.invalid/" + mask;
@@ -432,17 +432,40 @@ for (let mask = 0; mask < 64; mask++) {
     ["cloudProvider", builtIn], ["cloudEndpoint", ""],
   ];
   for (const [i, [field, value]] of edits.entries()) {
-    app.setCloudField(field, value);
-    assert.equal(app.cloudConnection()[field], value);
+    if (field === "cloudProvider") app.selectCloudProvider(value);
+    else app.persistCloudSetting("endpoint", value);
+    assert.equal(field === "cloudProvider" ? app.cloudProvider() : app.cloudSettingValue("endpoint"), value);
+    if (app.cloudProvider() === optional) assert.equal(app.cloudConnection().cloudApiKey, undefined);
     if (mask & (1 << i)) await tick();
   }
   await app.finishRecordingAndSettings();
   assert.equal(saved.cloudEndpoint, "");
-  assert.equal(saved.iflytekEndpoint, url + "/other");
+  assert.equal(saved.cloudPluginSettings[optional].endpoint, url + "/other");
   assert.equal(saved.cloudProvider, builtIn);
 }
 assert.equal(maxWriting, 1);
 console.log("Store cloud field schedules checked:", 64);
+
+// Plugins can share a field name without sharing the stored value.
+const fields = [{ key: "region", label: "Region", inputType: "text", required: true, placeholder: "" }];
+app.cloudPlugins.set([{ name: optional, fields }, { name: "Second", fields }]);
+for (const [name, region] of [[optional, "east"], ["Second", "west"]]) {
+  app.selectCloudProvider(name);
+  assert.deepEqual(app.cloudSettingFields(), fields);
+  assert.equal(app.cloudSettingValue("region"), "");
+  await app.persistCloudSetting("region", region);
+}
+let tested;
+host.testCloudConnection = async (...args) => {
+  tested = args;
+  return { message: "ok" };
+};
+await app.testCloudAsr();
+assert.deepEqual(tested, ["Second", "", "", undefined, { region: "west" }]);
+app.selectCloudProvider(optional);
+assert.equal(app.cloudConnection().cloudPluginSettings.region, "east");
+await app.finishRecordingAndSettings();
+assert.equal(saved.cloudPluginSettings.Second.region, "west");
 
 // Yesterday follows the local calendar, including short or long days.
 const initialZone = process.env.TZ;

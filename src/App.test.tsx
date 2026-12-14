@@ -196,7 +196,7 @@ describe("Echo desktop application", () => {
   test("switching providers keeps rapidly entered credentials in their own fields", async () => {
     const app = await open("./App.tsx", { platform: "macos", width: 1220, height: 950 });
     await app.waitFor("id:open-settings-btn");
-    const { config, optionalCloudProvider } = await EchoNative.init();
+    const { config, cloudPlugins } = await EchoNative.init();
     try {
       await app.press("id:open-settings-btn");
       await app.press("id:settings-tab-asr");
@@ -208,18 +208,20 @@ describe("Echo desktop application", () => {
       expect((await EchoNative.getConfig()).cloudEndpoint).toBe("");
       expect((await EchoNative.getConfig()).cloudApiKey).toBe("test-builtin");
       expect(app.shows("id:cloudApiSecret")).toBe(false);
-      if (optionalCloudProvider) {
-        await app.press("id:cloud-provider-2");
+      const index = cloudPlugins.findIndex((plugin) => plugin.name === "讯飞转写");
+      if (index >= 0) {
+        const provider = index + 2;
+        await app.press("id:cloud-provider-" + provider);
         await app.waitFor("id:cloudApiSecret");
         await app.type("id:cloudApiKey", "test-optional");
         await app.type("id:cloudApiSecret", "test-secret");
-        for (const i of [0, 2, 1, 2, 0]) {
+        for (const i of [0, provider, 1, provider, 0]) {
           await app.press("id:cloud-provider-" + i);
           const saved = await EchoNative.getConfig();
           expect(saved.cloudApiKey).toBe("test-builtin");
-          expect(saved.iflytekApiKey).toBe("test-optional");
-          expect(saved.iflytekApiSecret).toBe("test-secret");
-          expect(app.shows("id:cloudApiSecret")).toBe(i === 2);
+          expect(saved.cloudPluginSettings["讯飞转写"].apiKey).toBe("test-optional");
+          expect(saved.cloudPluginSettings["讯飞转写"].apiSecret).toBe("test-secret");
+          expect(app.shows("id:cloudApiSecret")).toBe(i === provider);
         }
       }
       await app.press("id:asr-local");

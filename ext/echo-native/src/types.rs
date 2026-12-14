@@ -1,7 +1,54 @@
 //! Data transfer objects and event payloads shared between Rust and TSX.
 
+use std::collections::HashMap;
+
+use echo_asr_provider::CloudSettingInput;
+use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropEnum, PropError, TsTypes};
 use nsh_core::prelude::JsObject;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// A map sent across the native bridge as a JavaScript record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SettingsMap<T>(pub HashMap<String, T>);
+
+impl<T: JsValue + Serialize + DeserializeOwned> JsValue for SettingsMap<T> {
+    fn ts_type(types: &mut TsTypes) -> String {
+        format!("Record<string, {}>", T::ts_type(types))
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        let json = Value::from_js(value)?;
+        serde_json::from_value(json).map_err(|err| PropError(err.to_string()))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        let json = serde_json::to_value(self).map_err(|err| PropError(err.to_string()))?;
+        json.to_js(host)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, PropEnum)]
+#[serde(rename_all = "camelCase")]
+pub enum CloudSettingInputDto {
+    Text,
+    Password,
+    Url,
+    Number,
+}
+
+impl From<CloudSettingInput> for CloudSettingInputDto {
+    fn from(input: CloudSettingInput) -> Self {
+        match input {
+            CloudSettingInput::Text => Self::Text,
+            CloudSettingInput::Password => Self::Password,
+            CloudSettingInput::Url => Self::Url,
+            CloudSettingInput::Number => Self::Number,
+        }
+    }
+}
 
 macro_rules! dto {
     ($($(#[$meta:meta])* struct $name:ident $body:tt)*) => {
@@ -48,9 +95,7 @@ dto! {
         pub cloud_provider: String,
         pub cloud_endpoint: String,
         pub cloud_api_key: String,
-        pub iflytek_endpoint: Option<String>,
-        pub iflytek_api_key: Option<String>,
-        pub iflytek_api_secret: Option<String>,
+        pub cloud_plugin_settings: SettingsMap<SettingsMap<String>>,
     }
 
     struct SessionSummary {
@@ -138,6 +183,19 @@ dto! {
         pub path: String,
     }
 
+    struct CloudPluginDto {
+        pub name: String,
+        pub fields: Vec<CloudSettingFieldDto>,
+    }
+
+    struct CloudSettingFieldDto {
+        pub key: String,
+        pub label: String,
+        pub placeholder: String,
+        pub input_type: CloudSettingInputDto,
+        pub required: bool,
+    }
+
     struct CloudTestResultDto {
         pub ok: bool,
         pub latency_ms: u32,
@@ -150,7 +208,7 @@ dto! {
         pub storage: StorageStatsDto,
         pub devices: Vec<AudioDeviceDto>,
         pub system_audio_status: String,
-        pub optional_cloud_provider: Option<String>,
+        pub cloud_plugins: Vec<CloudPluginDto>,
     }
 
     #[derive(Default)]
@@ -171,6 +229,7 @@ dto! {
         pub cloud_endpoint: Option<String>,
         pub cloud_api_key: Option<String>,
         pub cloud_api_secret: Option<String>,
+        pub cloud_plugin_settings: Option<SettingsMap<String>>,
         pub simulate_input: Option<bool>,
     }
 }
@@ -200,15 +259,17 @@ impl Default for AppConfig {
             cloud_provider: "FunASR WS".into(),
             cloud_endpoint: "wss://dashscope.aliyuncs.com/api-ws/v1/inference".into(),
             cloud_api_key: String::new(),
-            iflytek_endpoint: None,
-            iflytek_api_key: None,
-            iflytek_api_secret: None,
+            cloud_plugin_settings: SettingsMap(HashMap::new()),
         }
     }
 }
 
 impl StartSessionRequest {
-    pub(crate) fn with_defaults(mut self, cfg: AppConfig, optional: Option<&str>) -> Self {
+    pub(crate) fn with_defaults(
+        mut self,
+        mut cfg: AppConfig,
+        is_plugin: impl FnOnce(&str) -> bool,
+    ) -> Self {
         self.source_type.get_or_insert(cfg.input_source);
         self.mic_device.get_or_insert(cfg.mic_device);
         self.mic_noise_suppression
@@ -222,11 +283,24 @@ impl StartSessionRequest {
         self.local_model.get_or_insert(cfg.local_model);
         self.vad_silence_ms.get_or_insert(cfg.vad_silence_ms);
         let provider = self.cloud_provider.get_or_insert(cfg.cloud_provider);
-        if optional == Some(provider.as_str()) {
-            self.cloud_endpoint = self.cloud_endpoint.or(cfg.iflytek_endpoint);
-            self.cloud_api_key = self.cloud_api_key.or(cfg.iflytek_api_key);
-            self.cloud_api_secret = self.cloud_api_secret.or(cfg.iflytek_api_secret);
-        } else {
+        if is_plugin(provider) {
+            let mut settings = cfg
+                .cloud_plugin_settings
+                .0
+                .remove(provider)
+                .map(|map| map.0)
+                .unwrap_or_default();
+            settings.extend(crate::asr::cloud::legacy_settings(
+                self.cloud_endpoint.take(),
+                self.cloud_api_key.take(),
+                self.cloud_api_secret.take(),
+            ));
+            if let Some(overrides) = self.cloud_plugin_settings.take() {
+                settings.extend(overrides.0);
+            }
+            self.cloud_plugin_settings = Some(SettingsMap(settings));
+        } else if crate::asr::cloud::is_builtin_cloud_provider(provider) {
+            self.cloud_plugin_settings = None;
             self.cloud_endpoint.get_or_insert(cfg.cloud_endpoint);
             self.cloud_api_key.get_or_insert(cfg.cloud_api_key);
         }

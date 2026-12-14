@@ -133,9 +133,11 @@ proptest! {
             cloud_provider: if saved_plugin { "plugin" } else { "FunASR WS" }.into(),
             cloud_endpoint: "default.url".into(),
             cloud_api_key: "default.key".into(),
-            iflytek_endpoint: Some("separate.url".into()),
-            iflytek_api_key: Some("separate.key".into()),
-            iflytek_api_secret: Some("separate.secret".into()),
+            cloud_plugin_settings: SettingsMap([("plugin".into(), SettingsMap([
+                ("endpoint".into(), "separate.url".into()),
+                ("apiKey".into(), "separate.key".into()),
+                ("apiSecret".into(), "separate.secret".into()),
+            ].into()))].into()),
             echo_cancellation: default_aec,
             mic_noise_suppression: default_nr,
             ..Default::default()
@@ -150,37 +152,22 @@ proptest! {
             mic_noise_suppression: override_nr,
             ..Default::default()
         }
-        .with_defaults(cfg, Some("plugin"));
+        .with_defaults(cfg, |name| name == "plugin");
         prop_assert_eq!(
             req.provider_name(),
             if plugin { "plugin" } else { "FunASR WS" }
         );
-        prop_assert_eq!(
-            req.cloud_endpoint,
-            override_endpoint.or_else(|| Some(
-                if plugin {
-                    "separate.url"
-                } else {
-                    "default.url"
-                }
-                .into()
-            ))
-        );
-        prop_assert_eq!(
-            req.cloud_api_key,
-            override_key.or_else(|| Some(
-                if plugin {
-                    "separate.key"
-                } else {
-                    "default.key"
-                }
-                .into()
-            ))
-        );
-        prop_assert_eq!(
-            req.cloud_api_secret,
-            plugin.then(|| "separate.secret".to_owned())
-        );
+        if plugin {
+            prop_assert!(req.cloud_endpoint.is_none() && req.cloud_api_key.is_none());
+            let settings = req.cloud_plugin_settings.unwrap().0;
+            prop_assert_eq!(&settings["endpoint"], override_endpoint.as_deref().unwrap_or("separate.url"));
+            prop_assert_eq!(&settings["apiKey"], override_key.as_deref().unwrap_or("separate.key"));
+            prop_assert_eq!(&settings["apiSecret"], "separate.secret");
+        } else {
+            prop_assert!(req.cloud_plugin_settings.is_none());
+            prop_assert_eq!(req.cloud_endpoint.as_deref(), Some(override_endpoint.as_deref().unwrap_or("default.url")));
+            prop_assert_eq!(req.cloud_api_key.as_deref(), Some(override_key.as_deref().unwrap_or("default.key")));
+        }
         prop_assert_eq!(req.echo_cancellation, override_aec.or(default_aec));
         prop_assert_eq!(
             req.mic_noise_suppression,

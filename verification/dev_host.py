@@ -108,18 +108,25 @@ def check_plugin_switch(root):
         workspace = root / checkout
         (workspace / "crates").mkdir(parents=True)
         if checkout == "plugin":
-            put(workspace / entry, "")
+            for name in ("iflytek", "another"):
+                put(workspace / f"crates/{name}/src/echo_asr_plugin.rs",
+                    'pub fn init() -> anyhow::Result<()> { println!("' + name + '"); Ok(()) }')
         crate = workspace / "ext/echo-native"
         put(crate / "Cargo.toml", """[package]
 name = "echo-native"
 version = "0.1.0"
 edition = "2024"
+[dependencies]
+anyhow = "1"
 [workspace]
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1.2"
 """)
         put(crate / "src/audio/macos_perm.m", "void fixture(void) {}")
-        put(crate / "src/main.rs", 'fn main(){println!("{}",cfg!(echo_iflytek));}')
+        put(crate / "src/main.rs", """
+mod plugins { include!(concat!(env!("OUT_DIR"), "/echo_asr_plugins.rs")); }
+fn main() { plugins::init().unwrap(); }
+""")
         shutil.copy2("ext/echo-native/build.rs", crate / "build.rs")
 
     env = {**os.environ, "CARGO_NET_OFFLINE": "true", "CARGO_TARGET_DIR": str(root / "shared")}
@@ -127,7 +134,8 @@ cc = "1.2"
         workspace = root / checkout
         actual = subprocess.check_output(["cargo", "run", "--quiet"],
                                          cwd=workspace / "ext/echo-native", env=env, text=True)
-        assert actual.strip() == str((workspace / entry).is_file()).lower(), checkout
+        expected = ["another", "iflytek"] if (workspace / entry).is_file() else []
+        assert actual.splitlines() == expected, checkout
     print("Plugin presence follows the active checkout even with a shared target directory")
 
 

@@ -12,18 +12,21 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::types::AppConfig;
+use crate::types::{AppConfig, SettingsMap};
 
-const ASR_FIELDS: [&str; 9] = [
+const ASR_FIELDS: [&str; 7] = [
     "asrMode",
     "localModel",
     "vadSilenceMs",
     "cloudProvider",
     "cloudEndpoint",
     "cloudApiKey",
-    "iflytekEndpoint",
-    "iflytekApiKey",
-    "iflytekApiSecret",
+    "cloudPluginSettings",
+];
+const LEGACY_PLUGIN_FIELDS: [(&str, &str); 3] = [
+    ("iflytekEndpoint", "endpoint"),
+    ("iflytekApiKey", "apiKey"),
+    ("iflytekApiSecret", "apiSecret"),
 ];
 const ENCRYPTED_ASR_FIELD: &str = "encryptedAsr";
 const ASR_KEY_FILE: &str = "asr-config.key";
@@ -75,7 +78,7 @@ pub fn ensure_layout(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Loads `config.json` and migrates any legacy plaintext ASR settings in place.
+/// Loads `config.json` and migrates legacy ASR settings in place.
 pub fn load_config(data_dir: &Path) -> Result<AppConfig> {
     let path = data_dir.join("config.json");
     let raw = match fs::read(&path) {
@@ -85,11 +88,14 @@ pub fn load_config(data_dir: &Path) -> Result<AppConfig> {
     };
     let mut document: Map<String, Value> =
         serde_json::from_slice(&raw).context("Echo 配置文件格式无效")?;
-    let contains_plaintext = ASR_FIELDS.iter().any(|field| document.contains_key(*field));
+    let asr_fields = ASR_FIELDS
+        .into_iter()
+        .chain(LEGACY_PLUGIN_FIELDS.map(|(old, _)| old));
+    let contains_plaintext = asr_fields.clone().any(|field| document.contains_key(field));
     if let Some(encrypted) = document.remove(ENCRYPTED_ASR_FIELD) {
         let encrypted = serde_json::from_value(encrypted).context("转写配置密文格式无效")?;
         let mut asr = decrypt_asr(data_dir, encrypted)?;
-        for field in ASR_FIELDS {
+        for field in asr_fields {
             document.remove(field);
             if let Some(value) = asr.remove(field) {
                 document.insert(field.to_owned(), value);
@@ -97,11 +103,31 @@ pub fn load_config(data_dir: &Path) -> Result<AppConfig> {
         }
     }
 
+    let mut contains_legacy_plugin = false;
+    let mut legacy_settings = echo_asr_provider::CloudSettings::new();
+    for (old, key) in LEGACY_PLUGIN_FIELDS {
+        if let Some(value) = document.remove(old) {
+            contains_legacy_plugin = true;
+            if let Some(value) = serde_json::from_value::<Option<String>>(value)
+                .context("旧版云端转写配置内容无效")?
+            {
+                legacy_settings.insert(key.to_owned(), value);
+            }
+        }
+    }
     let mut values = config_object(&AppConfig::default())?;
     values.extend(document);
-    let config = serde_json::from_value(Value::Object(values)).context("Echo 配置内容无效")?;
-    if contains_plaintext {
-        save_config(data_dir, &config).context("无法迁移明文转写配置")?;
+    let mut config: AppConfig =
+        serde_json::from_value(Value::Object(values)).context("Echo 配置内容无效")?;
+    if !legacy_settings.is_empty() {
+        config
+            .cloud_plugin_settings
+            .0
+            .entry("讯飞转写".to_owned())
+            .or_insert(SettingsMap(legacy_settings));
+    }
+    if contains_plaintext || contains_legacy_plugin {
+        save_config(data_dir, &config).context("无法迁移转写配置")?;
     }
     Ok(config)
 }
@@ -265,7 +291,9 @@ mod tests {
                 config,
                 AppConfig {
                     cloud_api_key: api,
-                    iflytek_api_secret: secret,
+                    cloud_plugin_settings: SettingsMap(secret.into_iter().map(|value| {
+                        ("讯飞转写".into(), SettingsMap([("apiSecret".into(), value)].into()))
+                    }).collect()),
                     echo_cancellation: toggle,
                     ..Default::default()
                 }
@@ -302,17 +330,21 @@ mod tests {
         let migrated = fs::read_to_string(&path).unwrap();
         let disk: Map<String, Value> = serde_json::from_str(&migrated).unwrap();
         assert_eq!(disk["theme"], "light");
-        assert!(ASR_FIELDS.iter().all(|field| !disk.contains_key(*field)));
+        assert!(
+            ASR_FIELDS
+                .into_iter()
+                .chain(LEGACY_PLUGIN_FIELDS.map(|(old, _)| old))
+                .all(|field| !disk.contains_key(field))
+        );
         assert!(disk.contains_key(ENCRYPTED_ASR_FIELD));
         assert!(!migrated.contains("fixture"));
         assert_eq!(config.asr_mode, "cloud");
         assert_eq!(config.cloud_endpoint, "ws://fixture.example/transcribe");
         assert_eq!(config.cloud_api_key, "fixture-cloud-key");
-        assert_eq!(config.iflytek_api_key.as_deref(), Some("fixture-ist-key"));
-        assert_eq!(
-            config.iflytek_api_secret.as_deref(),
-            Some("fixture-ist-secret")
-        );
+        assert_eq!(config.cloud_plugin_settings.0.len(), 1);
+        let settings = &config.cloud_plugin_settings.0["讯飞转写"].0;
+        assert_eq!(settings["apiKey"], "fixture-ist-key");
+        assert_eq!(settings["apiSecret"], "fixture-ist-secret");
         assert_eq!(load_config(dir.path()).unwrap(), config);
 
         let key_path = dir.path().join(ASR_KEY_FILE);
@@ -329,6 +361,34 @@ mod tests {
         assert_eq!(fs::read(key_path).unwrap(), key);
         assert_ne!(fs::read_to_string(path).unwrap(), migrated);
         assert_eq!(load_config(dir.path()).unwrap(), config);
+    }
+
+    #[test]
+    fn migrates_previously_encrypted_plugin_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = serde_json::json!({
+            "cloudProvider": "Deepgram WS",
+            "cloudApiKey": "builtin-key",
+            "iflytekEndpoint": "ws://fixture.example",
+            "iflytekApiKey": "plugin-key",
+            "iflytekApiSecret": "plugin-secret"
+        });
+        let encrypted = encrypt_asr(dir.path(), legacy.as_object().unwrap()).unwrap();
+        let path = dir.path().join("config.json");
+        let original = serde_json::json!({ ENCRYPTED_ASR_FIELD: encrypted }).to_string();
+        fs::write(&path, &original).unwrap();
+
+        let config = load_config(dir.path()).unwrap();
+        assert_eq!(config.cloud_provider, "Deepgram WS");
+        assert_eq!(config.cloud_api_key, "builtin-key");
+        let settings = &config.cloud_plugin_settings.0["讯飞转写"].0;
+        assert_eq!(settings["endpoint"], "ws://fixture.example");
+        assert_eq!(settings["apiKey"], "plugin-key");
+        assert_eq!(settings["apiSecret"], "plugin-secret");
+        let migrated = fs::read_to_string(&path).unwrap();
+        assert_ne!(migrated, original);
+        assert_eq!(load_config(dir.path()).unwrap(), config);
+        assert_eq!(fs::read_to_string(&path).unwrap(), migrated);
     }
 
     #[test]

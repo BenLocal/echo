@@ -18,7 +18,7 @@ use nsh_core::file_dialog::{FileFilter, SaveDialog};
 use nsh_core::prelude::*;
 use uuid::Uuid;
 
-use crate::asr::cloud::{optional_cloud_provider, test_cloud_connection};
+use crate::asr::cloud::{legacy_settings, test_cloud_connection};
 use crate::asr::local::list_local_models;
 use crate::audio::capture::{AudioTestController, EventEmitter, RecordingController};
 use crate::audio::devices::{list_input_devices, system_audio_status};
@@ -28,9 +28,10 @@ use crate::db::{Database, now_unix_ms};
 use crate::export::{format_export, write_export_file};
 use crate::player::PlayerController;
 use crate::types::{
-    AppConfig, ArchivePage, AudioDeviceDto, AudioTestStatusDto, CloudTestResultDto,
-    ExportPreviewDto, InitResultDto, LocalModelDto, NativeEvent, SearchHitDto, SegmentDto,
-    SessionSummary, StartSessionRequest, StorageStatsDto,
+    AppConfig, ArchivePage, AudioDeviceDto, AudioTestStatusDto, CloudPluginDto,
+    CloudSettingFieldDto, CloudTestResultDto, ExportPreviewDto, InitResultDto, LocalModelDto,
+    NativeEvent, SearchHitDto, SegmentDto, SessionSummary, SettingsMap, StartSessionRequest,
+    StorageStatsDto,
 };
 
 type SubscriberMap = Arc<Mutex<HashMap<u64, (String, async_channel::Sender<String>)>>>;
@@ -131,10 +132,9 @@ impl EchoRuntime {
             prev.stop(&self.db, &self.emitter)?;
         }
         self.player.stop();
-        let req = request.with_defaults(
-            self.config.lock().unwrap().clone(),
-            optional_cloud_provider(),
-        );
+        let req = request.with_defaults(self.config.lock().unwrap().clone(), |name| {
+            echo_asr_provider::provider(name).is_some()
+        });
         let id = format!("sess_{}", Uuid::new_v4().simple());
         let title = req
             .title
@@ -236,7 +236,23 @@ impl EchoRuntime {
             system_audio_status: system_audio_status(&devices),
             devices,
             recovered_sessions: std::mem::take(&mut *self.recovered_sessions.lock().unwrap()),
-            optional_cloud_provider: optional_cloud_provider().map(str::to_owned),
+            cloud_plugins: echo_asr_provider::providers()
+                .into_iter()
+                .map(|provider| CloudPluginDto {
+                    name: provider.name().to_owned(),
+                    fields: provider
+                        .settings_fields()
+                        .iter()
+                        .map(|field| CloudSettingFieldDto {
+                            key: field.key.to_owned(),
+                            label: field.label.to_owned(),
+                            placeholder: field.placeholder.to_owned(),
+                            input_type: field.input_type.into(),
+                            required: field.required,
+                        })
+                        .collect(),
+                })
+                .collect(),
         })
     }
 
@@ -621,15 +637,15 @@ impl EchoNative {
         endpoint: String,
         api_key: String,
         api_secret: Option<String>,
+        plugin_settings: Option<SettingsMap<String>>,
     ) -> Result<CloudTestResultDto, String> {
         blocking(move || {
             asr::init_cloud_plugins()?;
-            Ok(test_cloud_connection(
-                &provider,
-                &endpoint,
-                &api_key,
-                api_secret.as_deref().unwrap_or_default(),
-            ))
+            let settings = match plugin_settings {
+                Some(settings) if echo_asr_provider::provider(&provider).is_some() => settings.0,
+                _ => legacy_settings(Some(endpoint), Some(api_key), api_secret),
+            };
+            Ok(test_cloud_connection(&provider, &settings))
         })
         .await
         .map_err(|e| e.to_string())?

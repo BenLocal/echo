@@ -262,9 +262,16 @@ impl RecordingController {
                 let warning_session = session_id.clone();
                 let mut engine = CloudWsAsrEngine::new(
                     cloud_provider.clone(),
-                    req.cloud_endpoint.clone().unwrap_or_default(),
-                    req.cloud_api_key.clone().unwrap_or_default(),
-                    req.cloud_api_secret.clone().unwrap_or_default(),
+                    req.cloud_plugin_settings
+                        .as_ref()
+                        .map(|map| map.0.clone())
+                        .unwrap_or_else(|| {
+                            crate::asr::cloud::legacy_settings(
+                                req.cloud_endpoint.clone(),
+                                req.cloud_api_key.clone(),
+                                req.cloud_api_secret.clone(),
+                            )
+                        }),
                     asr_sink.clone(),
                     Arc::new(move |message| {
                         emit_session_state(

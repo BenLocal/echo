@@ -311,27 +311,6 @@ function AudioPane() {
   );
 }
 
-function CloudInput(props: {
-  field: "cloudEndpoint" | "cloudApiKey" | "cloudApiSecret";
-  label: string;
-  placeholder: string;
-  masked?: boolean;
-}) {
-  return (
-    <Input
-      testID={props.field}
-      accessibilityLabel={props.label}
-      disabled={!app.cloudProviderSupported()}
-      masked={props.masked}
-      value={app.cloudConnection()[props.field] ?? ""}
-      placeholder={props.placeholder}
-      onChange={({ value }) => app.setCloudField(props.field, value)}
-      class="h-8 px-2.5 rounded-[6px] border border-border bg-card text-foreground text-[12.5px]"
-      style={props.field === "cloudApiKey" ? { flex: 1 } : undefined}
-    />
-  );
-}
-
 function scanModels() {
   void app.refreshLocalModels().catch(() => app.showToast("无法检测本地模型"));
 }
@@ -391,8 +370,7 @@ function AsrPane() {
   });
   const showKey = signal(false);
   const providerOptions = () => {
-    const optional = app.optionalCloudProvider();
-    const names = optional ? [...app.builtinCloudProviders, optional] : app.builtinCloudProviders;
+    const names = [...app.builtinCloudProviders, ...app.cloudPlugins().map((plugin) => plugin.name)];
     return names.map((name, i) => [name, name, "cloud-provider-" + i] as const);
   };
   const runningEngine = signal<{ sessionId: string; name: string } | null>(null);
@@ -469,33 +447,43 @@ function AsrPane() {
             <ChoiceSetting
               label="云端服务商" desc={app.cloudProviderSupported() ? "选择实时转写服务" : "所选服务不可用，请选择其他服务"}
               field="cloudProvider" options={providerOptions()}
-              onSelect={(value) => { showKey.set(false); app.setCloudField("cloudProvider", value); }}
+              onSelect={(value) => { showKey.set(false); app.selectCloudProvider(value); }}
             />
-            <View class="gap-1.5">
-              <Text class="text-[12px]" style={{ color: colors().fgSecondary }}>WebSocket 地址</Text>
-              <CloudInput field="cloudEndpoint" label="转写 WebSocket 地址" placeholder={app.usesOptionalCloudProvider() ? "ws://主机:端口" : "wss://api.deepgram.com/v1/listen"} />
-            </View>
-            <If when={app.cloudProviderSupported()}>
-              {() => (
-                <View class="gap-1.5">
-                  <Text class="text-[12px]" style={{ color: colors().fgSecondary }}>API Key</Text>
-                  <View class="flex-row items-center gap-2">
-                    <CloudInput field="cloudApiKey" label="转写 API Key" masked={!showKey()} placeholder={app.usesOptionalCloudProvider() ? "填写服务的 API Key" : "可选（FunASR 内网可留空）"} />
-                    <Button accessibilityLabel="切换密钥可见性" onPress={() => showKey.set(!showKey())} class="w-8 h-8 rounded-[6px] border border-border bg-card items-center justify-center" hoverStyle={{ backgroundColor: colors().surfaceHover }}>
-                      <SvgIcon name="eye" size={14} color={() => colors().muted} />
-                    </Button>
+            <Each of={app.cloudSettingFields()}>
+              {(field) => {
+                const isPassword = () => field().inputType === "password";
+                const key = () => field().key;
+                return (
+                  <View class="gap-1.5">
+                    <Text class="text-[12px]" style={{ color: colors().fgSecondary }}>
+                      {field().label}{field().required ? "（必填）" : ""}
+                    </Text>
+                    <View class="flex-row items-center gap-2">
+                      <Input
+                        testID={"cloud" + key().charAt(0).toUpperCase() + key().slice(1)}
+                        accessibilityLabel={`转写 ${field().label}`}
+                        value={app.cloudSettingValue(key())}
+                        placeholder={field().placeholder}
+                        masked={isPassword() && !showKey()}
+                        keyboardType={field().inputType === "url" ? "url" : field().inputType === "number" ? "decimal-pad" : "default"}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        onChange={({ value }) => void app.persistCloudSetting(key(), value)}
+                        class="h-8 px-2.5 rounded-[6px] border border-border bg-card text-foreground text-[12.5px]"
+                        style={{ flex: 1 }}
+                      />
+                      <If when={isPassword()}>
+                        {() => (
+                          <Button accessibilityLabel="切换密钥可见性" onPress={() => showKey.set(!showKey())} class="w-8 h-8 rounded-[6px] border border-border bg-card items-center justify-center" hoverStyle={{ backgroundColor: colors().surfaceHover }}>
+                            <SvgIcon name="eye" size={14} color={() => colors().muted} />
+                          </Button>
+                        )}
+                      </If>
+                    </View>
                   </View>
-                  <If when={app.usesOptionalCloudProvider()}>
-                    {() => (
-                      <>
-                        <Text class="text-[12px]" style={{ color: colors().fgSecondary }}>API Secret</Text>
-                        <CloudInput field="cloudApiSecret" label="转写 API Secret" masked={!showKey()} placeholder="填写服务的签名密钥" />
-                      </>
-                    )}
-                  </If>
-                </View>
-              )}
-            </If>
+                );
+              }}
+            </Each>
             <View class="flex-row items-center gap-2">
               <SettingsAction run={app.testCloudAsr} disabled={!app.cloudProviderSupported()} label="测试连接" />
               <If when={Boolean(app.cloudTestStatus())}>{() => <Text class="text-[11.5px] text-muted-foreground">{app.cloudTestStatus() ?? ""}</Text>}</If>
