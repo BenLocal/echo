@@ -1015,6 +1015,34 @@ mod tests {
     }
 
     #[test]
+    fn gtcrn_switches_preserve_playback_with_active_mic() -> Result<()> {
+        // Mute only at the mixer so GTCRN sees a nonzero microphone
+        // signal while the output must match the playback track exactly.
+        let mut pipeline = MicPipeline {
+            mixer: Mixer::new(MixSettings {
+                auto_gain: false,
+                mic: 0,
+                system: 100,
+            }),
+            denoiser: None,
+            echo_canceller: None,
+            mix_playback: true,
+        };
+        let mut output = Vec::new();
+        let mut expected = Vec::new();
+        let mut filters = DenoiseSession::default();
+        for (enabled, n) in [(false, 321), (true, 1501), (false, 23), (true, 837)] {
+            output.extend(pipeline.set_denoiser(filters.prepare(enabled)?));
+            let playback: Vec<i16> = (0..n).map(|i| i as i16 * 17 - 12000).collect();
+            expected.extend(playback.iter().map(|&s| f32::from(s) / 32768.0));
+            output.extend(pipeline.process(&vec![0.125; n], &playback));
+        }
+        output.extend(pipeline.flush());
+        assert_eq!(output, expected);
+        Ok(())
+    }
+
+    #[test]
     fn mixed_pipeline_bounds_backlog_and_drains_partial_frames() -> Result<()> {
         let mut pipeline = MicPipeline {
             mixer: Mixer::new(MixSettings {
