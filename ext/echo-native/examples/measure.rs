@@ -96,22 +96,15 @@ fn measure_dsp(denoise: bool, aec: bool) -> Result<()> {
             Some(aec) => aec.process(&pcm, &render),
             None => (pcm, render),
         };
-        let (pcm, render) = match filter.as_mut() {
-            Some(gtcrn) if !pcm.is_empty() => gtcrn.process(&pcm, render),
-            _ => (pcm, render),
-        };
-        count += black_box(mixer.process(&pcm, render)).len();
+        let mixed = denoise::denoise_and_mix(filter.as_mut(), &mut mixer, &pcm, &render);
+        count += black_box(mixed).len();
         if i >= 100 {
             timings.push(start.elapsed().as_secs_f64() * 1e6);
         }
     }
     if let Some(mut echo) = echo {
         let (tail, render) = echo.flush();
-        let (pcm, render) = match filter.as_mut() {
-            Some(gtcrn) => gtcrn.process(&tail, render),
-            None => (tail, render),
-        };
-        count += mixer.process(&pcm, render).len();
+        count += denoise::denoise_and_mix(filter.as_mut(), &mut mixer, &tail, &render).len();
     }
     if let Some(mut filter) = filter {
         let (pcm, render) = filter.flush();

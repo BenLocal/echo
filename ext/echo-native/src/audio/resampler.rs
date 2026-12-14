@@ -82,11 +82,16 @@ impl MonoResampler {
 
 /// Converts normalized `f32` samples `[-1.0, 1.0]` into clamped `i16` PCM samples.
 pub fn f32_to_i16(samples: &[f32], out: &mut Vec<i16>) {
-    out.reserve(samples.len());
-    for &s in samples {
-        let clamped = s.clamp(-1.0, 1.0);
-        out.push((clamped * 32767.0).round() as i16);
-    }
+    out.extend(samples.iter().map(|&v| {
+        let x = v.clamp(-1.0, 1.0) * 32767.0;
+        // Round ties away from zero without a scalar roundf call. Explicitly
+        // handle the float just below 0.5: adding 0.5 can round it up to 1.
+        if x.abs() < 0.5 {
+            0
+        } else {
+            (x + 0.5_f32.copysign(x)) as i16
+        }
+    }));
 }
 
 /// Computes root-mean-square energy `[0.0, 1.0]` of an `f32` audio buffer.
@@ -102,6 +107,22 @@ pub fn rms_level(samples: &[f32]) -> f64 {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn pcm_matches_round_at_every_quantization_boundary() {
+        let mut input = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 0.0];
+        for n in -32768..32768 {
+            let v = (n as f32 + 0.5) / 32767.0;
+            input.extend([v.next_down(), v, v.next_up()]);
+        }
+        let mut out = vec![17];
+        f32_to_i16(&input, &mut out);
+        assert_eq!(out[0], 17);
+        assert_eq!(out.len(), input.len() + 1);
+        for (v, &got) in input.into_iter().zip(&out[1..]) {
+            assert_eq!(got, (v.clamp(-1.0, 1.0) * 32767.0).round() as i16, "{v}");
+        }
+    }
 
     proptest! {
         #[test]

@@ -25,19 +25,42 @@ fn peak(pcm: &[u8]) -> u16 {
         .unwrap_or(0)
 }
 
-/// Retain the maximum magnitude of every 1024 samples (about 110 KiB/hour).
-#[derive(Default)]
+/// Keep at most 128 KiB of peaks. Coarser blocks cost a few extra reads
+/// at seal time, never accuracy: partial edges are read from the PCM file.
 pub(super) struct Peaks {
     blocks: Vec<u16>,
+    width: usize,
     pub samples: usize,
 }
 
+impl Default for Peaks {
+    fn default() -> Self {
+        Self {
+            blocks: Vec::new(),
+            width: BLOCK,
+            samples: 0,
+        }
+    }
+}
+
 impl Peaks {
-    pub fn push(&mut self, mut bytes: &[u8]) {
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.push_capped(bytes, 65536);
+    }
+
+    fn push_capped(&mut self, mut bytes: &[u8], limit: usize) {
         assert!(bytes.len().is_multiple_of(2));
         while !bytes.is_empty() {
-            let offset = self.samples % BLOCK;
-            let n = (BLOCK - offset).min(bytes.len() / 2);
+            let offset = self.samples % self.width;
+            if offset == 0 && self.blocks.len() == limit {
+                // Only merge complete pairs; the new sample starts a fresh block.
+                for i in 0..limit / 2 {
+                    self.blocks[i] = self.blocks[2 * i].max(self.blocks[2 * i + 1]);
+                }
+                self.blocks.truncate(limit / 2);
+                self.width *= 2;
+            }
+            let n = (self.width - offset).min(bytes.len() / 2);
             let value = peak(&bytes[..2 * n]);
             if offset == 0 {
                 self.blocks.push(value);
@@ -58,8 +81,8 @@ impl Peaks {
         let mut pos = 0_usize;
         for (i, dst) in data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let end = super::frames::bar_end(i, BINS, self.samples);
-            let first = pos.div_ceil(BLOCK);
-            let last = end / BLOCK;
+            let first = pos.div_ceil(self.width);
+            let last = end / self.width;
             let mut value = self.blocks[first.min(last)..last]
                 .iter()
                 .copied()
@@ -67,13 +90,15 @@ impl Peaks {
                 .unwrap_or(0);
             // A partial block cannot exceed its own maximum. For a long bin
             // most edges therefore need no disk access at all.
-            let split = end.min(first * BLOCK);
-            for (start, stop) in [(pos, split), (split.max(last * BLOCK), end)] {
-                if start < stop && self.blocks[start / BLOCK] > value {
+            let split = end.min(first * self.width);
+            for (start, stop) in [(pos, split), (split.max(last * self.width), end)] {
+                if start < stop && self.blocks[start / self.width] > value {
                     raw.seek(SeekFrom::Start(base as u64 + start as u64 * 2))?;
-                    let slice = &mut buf[..2 * (stop - start)];
-                    raw.read_exact(slice)?;
-                    value = value.max(peak(slice));
+                    for at in (start..stop).step_by(BLOCK) {
+                        let slice = &mut buf[..2 * (stop - at).min(BLOCK)];
+                        raw.read_exact(slice)?;
+                        value = value.max(peak(slice));
+                    }
                 }
             }
             dst.copy_from_slice(&value.to_le_bytes());
@@ -152,4 +177,37 @@ pub(crate) fn read(path: &Path) -> Option<Vec<f64>> {
             (peak <= 32768).then(|| 0.08 + f64::from(peak) * (0.88 / 32768.0))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::io::Cursor;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+        #[test]
+        fn compacted_peaks_are_exact_across_partial_edges(
+            len in 8193usize..100_000, stride in 1usize..3000, seed in any::<u32>(),
+        ) {
+            let mut state = seed;
+            let pcm: Vec<_> = (0..len).map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state>>16) as i16
+            }).collect();
+            let raw: Vec<_> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+            let mut peaks = Peaks::default();
+            for chunk in raw.chunks(2 * stride) {
+                peaks.push_capped(chunk, 8);
+                prop_assert!(peaks.blocks.len() <= 8);
+            }
+            let bars = peaks.bars(Cursor::new(&raw),0).unwrap();
+            for (i, pair) in bars.as_chunks::<2>().0.iter().enumerate() {
+                let span = i*len/BINS..(i+1)*len/BINS;
+                let want = pcm[span].iter().map(|s|s.unsigned_abs()).max().unwrap();
+                prop_assert_eq!(u16::from_le_bytes(*pair),want);
+            }
+        }
+    }
 }

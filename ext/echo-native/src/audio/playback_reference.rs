@@ -18,10 +18,14 @@ pub(super) fn reference_window(available: usize, limit: Option<usize>) -> std::o
 }
 
 impl PlaybackReference {
-    pub(super) fn read(&mut self, limit: Option<usize>) -> Result<Vec<i16>> {
+    pub(super) fn read_into(&mut self, limit: Option<usize>, pcm: &mut Vec<i16>) -> Result<()> {
+        pcm.clear();
         let input = match self {
             #[cfg(target_os = "linux")]
-            Self::Monitor(monitor) => return Ok(monitor.read(limit)?.to_vec()),
+            Self::Monitor(monitor) => {
+                pcm.extend_from_slice(monitor.read(limit)?);
+                return Ok(());
+            }
             Self::Buffered(input) => input,
         };
         let window = reference_window(input.slots(), limit);
@@ -31,11 +35,10 @@ impl PlaybackReference {
         let count = window.len();
         let chunk = input.read_chunk(count)?;
         let (head, tail) = chunk.as_slices();
-        let mut pcm = Vec::with_capacity(count);
-        f32_to_i16(head, &mut pcm);
-        f32_to_i16(tail, &mut pcm);
+        f32_to_i16(head, pcm);
+        f32_to_i16(tail, pcm);
         chunk.commit_all();
-        Ok(pcm)
+        Ok(())
     }
 }
 
@@ -54,6 +57,7 @@ mod tests {
             let mut reference = PlaybackReference::Buffered(consumer);
             let mut expected = VecDeque::new();
             let mut seq = 0i16;
+            let mut pcm = Vec::new();
             for (n, limit) in actions {
                 let block = (0..n)
                     .map(|_| {
@@ -63,8 +67,9 @@ mod tests {
                     })
                     .collect::<Vec<_>>();
                 producer.push_entire_slice(&block).unwrap();
+                reference.read_into(limit, &mut pcm).unwrap();
                 let Some(count) = limit else {
-                    prop_assert!(reference.read(None).unwrap().is_empty());
+                    prop_assert!(pcm.is_empty());
                     expected.clear();
                     continue;
                 };
@@ -74,7 +79,7 @@ mod tests {
                 let next = expected
                     .drain(..count.min(expected.len()))
                     .collect::<Vec<_>>();
-                prop_assert_eq!(reference.read(limit).unwrap(), next);
+                prop_assert_eq!(&pcm, &next);
                 prop_assert!(expected.len() <= 320);
             }
         }

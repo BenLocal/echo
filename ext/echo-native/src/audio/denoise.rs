@@ -1,6 +1,6 @@
 //! Streaming microphone noise suppression and alignment of the system audio.
 
-use std::collections::VecDeque;
+use std::collections::{VecDeque, vec_deque::Drain};
 use std::io::Write;
 use std::sync::Arc;
 
@@ -78,24 +78,48 @@ impl MicDenoiser {
         })
     }
 
-    pub(super) fn process(&mut self, mic: &[f32], system: Vec<i16>) -> (Vec<f32>, Vec<i16>) {
+    pub(super) fn process(
+        &mut self,
+        mic: &[f32],
+        system: impl AsRef<[i16]>,
+    ) -> (Vec<f32>, Drain<'_, i16>) {
+        let system = system.as_ref();
         let padding = mic.len().saturating_sub(system.len());
         self.system_samples
-            .extend(system.into_iter().take(mic.len()));
+            .extend(system.iter().copied().take(mic.len()));
         self.system_samples.extend(std::iter::repeat_n(0, padding));
         let samples = self.model.run(mic, TARGET_SAMPLE_RATE as i32).samples;
         self.aligned(samples)
     }
 
-    pub(super) fn flush(&mut self) -> (Vec<f32>, Vec<i16>) {
+    pub(super) fn flush(&mut self) -> (Vec<f32>, Drain<'_, i16>) {
         let tail = self.model.flush().samples;
         self.model.reset();
         self.aligned(tail)
     }
 
-    fn aligned(&mut self, mic: Vec<f32>) -> (Vec<f32>, Vec<i16>) {
+    // Dropping the drain also discards unread samples, keeping the next
+    // frame aligned even when a caller only consumes the microphone.
+    fn aligned(&mut self, mic: Vec<f32>) -> (Vec<f32>, Drain<'_, i16>) {
         let frames = mic.len().min(self.system_samples.len());
-        (mic, self.system_samples.drain(..frames).collect())
+        (mic, self.system_samples.drain(..frames))
+    }
+}
+
+pub(super) fn denoise_and_mix(
+    filter: Option<&mut MicDenoiser>,
+    mixer: &mut super::mixer::Mixer,
+    mic: &[f32],
+    render: &[i16],
+) -> Vec<f32> {
+    if mic.is_empty() {
+        return Vec::new();
+    }
+    if let Some(filter) = filter {
+        let (mic, render) = filter.process(mic, render);
+        mixer.process(&mic, render)
+    } else {
+        mixer.process(mic, render.iter().copied())
     }
 }
 
@@ -132,6 +156,21 @@ mod tests {
             assert!(filters.prepare(false).unwrap().is_none());
             assert!(Arc::ptr_eq(filters.0.as_ref().unwrap(), &cached.model));
         }
+    }
+
+    #[test]
+    fn unread_playback_is_not_replayed_in_the_next_frame() {
+        let mut denoiser = MicDenoiser::new().unwrap();
+        let (mic, mut playback) = denoiser.process(&[0.0; 1600], vec![7; 1600]);
+        assert_eq!(playback.next(), Some(7));
+        assert!(playback.len() > 0);
+        drop(playback);
+
+        let mut remaining: Vec<_> = denoiser.process(&[0.0; 1600], vec![9; 1600]).1.collect();
+        remaining.extend(denoiser.flush().1);
+        let delayed = 1600 - mic.len();
+        assert_eq!(&remaining[..delayed], vec![7; delayed]);
+        assert_eq!(&remaining[delayed..], &[9; 1600]);
     }
 
     #[test]

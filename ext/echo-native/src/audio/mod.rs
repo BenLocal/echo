@@ -5,6 +5,7 @@ pub(crate) mod denoise;
 pub mod devices;
 mod echo_cancel;
 pub(crate) mod frames;
+mod input_queue;
 #[cfg(target_os = "linux")]
 mod linux_monitor;
 pub mod macos_perm;

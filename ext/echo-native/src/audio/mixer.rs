@@ -64,7 +64,9 @@ impl Limiter {
         let end = (self.gain + (1.0 - self.gain) / 75.0)
             .min(self.ceiling)
             .min(ceiling);
-        if self.len > 0 {
+        if self.gain == 1.0 && end == 1.0 {
+            out.extend_from_slice(&self.pending[..self.len]);
+        } else if self.len > 0 {
             let step = (end - self.gain) / self.len as f32;
             for (i, s) in self.pending[..self.len].iter().enumerate() {
                 out.push(s * (self.gain + step * (i + 1) as f32));
@@ -145,7 +147,9 @@ impl Mixer {
         mic: &[f32],
         system: impl IntoIterator<Item = i16>,
     ) -> Vec<f32> {
-        let mut out = Vec::with_capacity(self.used + mic.len());
+        // A partial frame stays in the mixer and needs no output buffer yet.
+        let complete_frames = (self.used + mic.len()) / FRAME;
+        let mut out = Vec::with_capacity(complete_frames * FRAME);
         let mut render = system.into_iter();
         for &sample in mic {
             self.mic[self.used] = if sample.is_finite() { sample } else { 0.0 };
@@ -237,7 +241,9 @@ mod tests {
         mixer.process(&mic, system);
         mixer.process(&mic, system);
         assert_eq!(mixer.process(&mic, system), [0.25; FRAME]);
-        assert!(mixer.process(&mic[..47], []).is_empty());
+        let partial = mixer.process(&mic[..47], []);
+        assert!(partial.is_empty());
+        assert_eq!(partial.capacity(), 0);
         assert_eq!(mixer.flush(), vec![0.25; LOOKAHEAD + 47]);
         assert!(mixer.flush().is_empty());
     }

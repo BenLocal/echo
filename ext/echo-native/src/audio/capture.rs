@@ -1,8 +1,9 @@
 //! Live audio capture via `cpal` (and deterministic simulation mode for tests).
 
+use super::input_queue;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -67,25 +68,17 @@ struct MicPipeline {
 }
 
 impl MicPipeline {
-    fn process(&mut self, mut mic: Vec<f32>, mut render: Vec<i16>) -> Vec<f32> {
+    fn process(&mut self, mic: &[f32], render: &[i16]) -> Vec<f32> {
         if let Some(aec) = &mut self.echo_canceller {
-            (mic, render) = aec.process(&mic, &render);
+            let (mic, render) = aec.process(mic, render);
+            return self.denoise_and_mix(&mic, &render);
         }
         self.denoise_and_mix(mic, render)
     }
 
-    fn denoise_and_mix(&mut self, mic: Vec<f32>, mut render: Vec<i16>) -> Vec<f32> {
-        if !self.mix_playback {
-            render.clear();
-        }
-        if mic.is_empty() {
-            return mic;
-        }
-        let (mic, render) = match self.denoiser.as_mut() {
-            Some(denoiser) => denoiser.process(&mic, render),
-            None => (mic, render),
-        };
-        self.mixer.process(&mic, render)
+    fn denoise_and_mix(&mut self, mic: &[f32], render: &[i16]) -> Vec<f32> {
+        let render = if self.mix_playback { render } else { &[] };
+        super::denoise::denoise_and_mix(self.denoiser.as_mut(), &mut self.mixer, mic, render)
     }
 
     fn set_denoiser(&mut self, next: Option<MicDenoiser>) -> Vec<f32> {
@@ -99,7 +92,7 @@ impl MicPipeline {
     fn flush_echo(&mut self) -> Vec<f32> {
         self.echo_canceller.take().map_or_else(Vec::new, |mut aec| {
             let (mic, render) = aec.flush();
-            self.denoise_and_mix(mic, render)
+            self.denoise_and_mix(&mic, &render)
         })
     }
 
@@ -139,7 +132,7 @@ pub struct RecordingController {
     pub(crate) denoising: DenoiseSession,
     paused: Arc<AtomicBool>,
     inputs: Inputs,
-    cmd_tx: mpsc::Sender<WorkerCmd>,
+    cmd_tx: input_queue::Sender<WorkerCmd>,
     worker: JoinHandle<Result<Recording>>,
 }
 
@@ -296,7 +289,7 @@ impl RecordingController {
             };
         let writer = SessionAudioWriter::for_codec(data_dir, &session_id, codec)?;
 
-        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let (cmd_tx, cmd_rx) = input_queue::channel(capture.mix_playback || capture.cancel_echo);
         let worker = spawn_processing_worker(
             data_dir.to_path_buf(),
             db.clone(),
@@ -436,7 +429,7 @@ fn spawn_processing_worker(
     mut writer: SessionAudioWriter,
     mut asr: Box<dyn AsrEngine>,
     mut pipeline: MicPipeline,
-    rx: mpsc::Receiver<WorkerCmd>,
+    rx: input_queue::Receiver<WorkerCmd>,
 ) -> Result<JoinHandle<Result<Recording>>> {
     let handle = thread::Builder::new()
         .name("echo-audio-worker".to_owned())
@@ -459,7 +452,9 @@ fn spawn_processing_worker(
                             seen_nonzero_audio = samples.iter().any(|s| s.abs() > 1e-6)
                                 || (pipeline.mix_playback && system.iter().any(|&s| s != 0));
                         }
-                        pipeline.process(samples, system)
+                        let out = pipeline.process(&samples, &system);
+                        rx.recycle(samples, system);
+                        out
                     }
                     WorkerCmd::SetMicDenoiser(next) => pipeline.set_denoiser(next),
                     WorkerCmd::SetMix(mix) => {
@@ -584,14 +579,14 @@ impl AudioTestController {
 
         let stopped = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = input_queue::channel(false);
         let stream = build_configured_input_stream(
             &device,
             supported,
             paused,
             stopped.clone(),
             move |pcm, _| {
-                let _ = tx.send(pcm);
+                let _ = tx.send(std::mem::replace(pcm, tx.buffers().0));
             },
         )?;
         stream.play()?;
@@ -612,6 +607,7 @@ impl AudioTestController {
                     }
 
                     win_samples.extend_from_slice(&pcm_16k);
+                    rx.recycle(pcm_16k, Vec::new());
                     if last_emit.elapsed() >= Duration::from_millis(50) && !win_samples.is_empty() {
                         last_emit = Instant::now();
                         let rms = rms_level(&win_samples);
@@ -674,7 +670,7 @@ fn open_cpal_streams(
     capture: CaptureOptions,
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
-    cmd_tx: mpsc::Sender<WorkerCmd>,
+    cmd_tx: input_queue::Sender<WorkerCmd>,
     warn: impl Fn(String) + Send + 'static,
 ) -> Result<Vec<cpal::Stream>> {
     let host = cpal::default_host();
@@ -705,21 +701,22 @@ fn open_cpal_streams(
         paused,
         stopped,
         move |samples, paused| {
-            let system = match playback
-                .as_mut()
-                .map(|input| input.read((!paused).then_some(samples.len())))
-            {
-                Some(Ok(samples)) => samples,
-                Some(Err(err)) => {
-                    log::warn!("System audio capture stopped: {err:#}");
-                    warn("系统播放采集已中断，录音继续使用麦克风".to_owned());
-                    playback = None;
-                    let _ = cmd_tx.send(WorkerCmd::DisableEchoCancellation);
-                    Vec::new()
-                }
-                None => Vec::new(),
+            let (next, mut system) = if paused {
+                Default::default()
+            } else {
+                cmd_tx.buffers()
             };
+            if let Some(input) = &mut playback
+                && let Err(err) = input.read_into((!paused).then_some(samples.len()), &mut system)
+            {
+                log::warn!("System audio capture stopped: {err:#}");
+                warn("系统播放采集已中断，录音继续使用麦克风".to_owned());
+                playback = None;
+                let _ = cmd_tx.send(WorkerCmd::DisableEchoCancellation);
+                system.clear();
+            }
             if !paused {
+                let samples = std::mem::replace(samples, next);
                 let _ = cmd_tx.send(WorkerCmd::Mic { samples, system });
             }
         },
@@ -785,7 +782,7 @@ fn open_loopback_stream(
         Arc::new(AtomicBool::new(false)),
         stopped.clone(),
         move |samples, _| {
-            let _ = producer.push_partial_slice(&samples);
+            let _ = producer.push_partial_slice(samples);
         },
     )?;
     stream.play()?;
@@ -798,7 +795,7 @@ fn build_configured_input_stream(
     supported: cpal::SupportedStreamConfig,
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
-    mut on_pcm: impl FnMut(Vec<f32>, bool) + Send + 'static,
+    mut on_pcm: impl FnMut(&mut Vec<f32>, bool) + Send + 'static,
 ) -> Result<cpal::Stream> {
     let sample_rate = supported.sample_rate();
     let channels = supported.channels() as usize;
@@ -808,6 +805,7 @@ fn build_configured_input_stream(
     let err_fn = |err| log::error!("cpal input stream error: {err}");
 
     let mut resampler = MonoResampler::new(sample_rate, channels);
+    let mut out = Vec::with_capacity(input_queue::SAMPLES);
     macro_rules! stream {
         ($sample:ty) => {
             device.build_input_stream(
@@ -816,13 +814,10 @@ fn build_configured_input_stream(
                     if stopped.load(Ordering::Relaxed) {
                         return;
                     }
-                    let frames = data.len() / channels.max(1);
-                    let capacity = (frames * TARGET_SAMPLE_RATE as usize)
-                        .div_ceil(sample_rate.max(1) as usize);
-                    let mut out = Vec::with_capacity(capacity);
+                    out.clear();
                     resampler.push_device_samples(data, &mut out);
                     if !out.is_empty() {
-                        on_pcm(out, paused.load(Ordering::Relaxed));
+                        on_pcm(&mut out, paused.load(Ordering::Relaxed));
                     }
                 },
                 err_fn,
@@ -841,7 +836,7 @@ fn build_configured_input_stream(
 fn spawn_simulated_input_thread(
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
-    cmd_tx: mpsc::Sender<WorkerCmd>,
+    cmd_tx: input_queue::Sender<WorkerCmd>,
     asr_sink: AsrSink,
 ) -> Result<JoinHandle<()>> {
     let script = [
@@ -999,8 +994,8 @@ mod tests {
                 echo_canceller: None,
                 mix_playback: options.mix_playback,
             };
-            let samples = mic.iter().map(|&v| f32::from(v) / 32768.0).collect();
-            let mut output = pipeline.process(samples, system.clone());
+            let samples: Vec<_> = mic.iter().map(|&v| f32::from(v) / 32768.0).collect();
+            let mut output = pipeline.process(&samples, &system);
             output.extend(pipeline.flush());
             prop_assert_eq!(output.len(), mic.len());
             let sums: Vec<_> = mic.iter().enumerate().map(|(i, &v)| {
@@ -1034,12 +1029,12 @@ mod tests {
         let frame = TARGET_SAMPLE_RATE as usize / 100;
         let mut written = 0;
         for i in 1..=100 {
-            let block = pipeline.process(vec![0.01; frame], vec![12000; frame]);
+            let block = pipeline.process(&vec![0.01; frame], &vec![12000; frame]);
             written += block.len();
             assert!(written <= i * frame);
             assert!(i * frame - written <= 62 * frame / 10);
         }
-        written += pipeline.process(vec![0.0; 17], vec![0; 17]).len();
+        written += pipeline.process(&[0.0; 17], &[0; 17]).len();
         written += pipeline.flush().len();
         assert_eq!(written, 100 * frame + 17);
         assert!(pipeline.flush().is_empty());
@@ -1069,8 +1064,8 @@ mod tests {
 
         for codec in ["FLAC", "WAV"] {
             let dir = tempfile::tempdir().unwrap();
-            let (tx, rx) = mpsc::channel();
-            let (events, seen) = mpsc::channel();
+            let (tx, rx) = input_queue::channel(false);
+            let (events, seen) = std::sync::mpsc::channel();
             let worker = spawn_processing_worker(
                 dir.path().into(),
                 Arc::new(Database::open(dir.path()).unwrap()),
@@ -1119,7 +1114,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let db = Arc::new(Database::open(data.path()).unwrap());
         let (asr, captured) = tracked_worker();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = input_queue::channel(false);
         let worker = spawn_processing_worker(
             data.path().to_path_buf(),
             db,

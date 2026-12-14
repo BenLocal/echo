@@ -28,11 +28,12 @@ impl MonitorCapture {
             hw.set_buffer_size_near((TARGET_SAMPLE_RATE / 10).into())?;
             pcm.hw_params(&hw)?;
         }
+        let frames = pcm.hw_params_current()?.get_buffer_size()? as usize;
         pcm.prepare()?;
         pcm.start()?;
         Ok(Self {
             pcm,
-            samples: Vec::new(),
+            samples: Vec::with_capacity(frames),
         })
     }
 

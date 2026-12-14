@@ -246,7 +246,7 @@ struct FlacWriter {
 
 impl FlacWriter {
     fn new(out: &Path, rate: u32) -> Result<Self> {
-        // A 128 ms block keeps the encoder's CPU bursts short. Use the
+        // A 256 ms block keeps the encoder's CPU bursts short. Use the
         // adaptive predictor, constant or verbatim subframes without also
         // evaluating every fixed predictor on the recording thread.
         let mut config = Encoder::default();
